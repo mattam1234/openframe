@@ -129,6 +129,28 @@ const images = {
   },
 }
 
+/**
+ * Display panel update (Nextion shell .tft). The upload streams the raw file to the
+ * device's filesystem; the device then flashes the panel itself — poll status().
+ */
+const panelUpdate = {
+  status: (displayId) => request('GET', `/api/panel-update?display=${encodeURIComponent(displayId)}`),
+
+  async upload(displayId, bytes) {
+    const res = await fetch(`${BASE}/api/panel-update?display=${encodeURIComponent(displayId)}`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
+      body: bytes,
+    })
+    if (!res.ok) {
+      let msg = await res.text()
+      try { msg = JSON.parse(msg).error || msg } catch { /* plain text */ }
+      throw new Error(`panel update → ${res.status}: ${msg}`)
+    }
+    return res.json()
+  },
+}
+
 export default {
   get:    (path)         => request('GET',    path),
   post:   (path, body)   => request('POST',   path, body),
@@ -137,4 +159,5 @@ export default {
   patch:  (path, body)   => request('PATCH',  path, body),
   fs,
   images,
+  panelUpdate,
 }

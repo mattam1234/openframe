@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <vector>
 
 struct DisplayConfig {
@@ -70,6 +71,13 @@ struct DisplayConfig {
     int8_t   txPin             = -1;
     uint32_t baudRate          = 9600;
     uint8_t  uartNum           = 2;   // Hardware UART number (0-2)
+
+    // Nextion shell (ESP-drawn, type "nextion_shell"). fastBaud: after connecting at
+    // the shell's start baud the panel is switched to this rate (0 = stay). fontHeights:
+    // pixel height of each font in the shell .tft, by font id — text of GFX size N is
+    // drawn with the font closest to 8×N px. Empty = the OpenFrame shell's fonts.
+    uint32_t             fastBaud    = 921600;
+    std::vector<uint8_t> fontHeights;
 };
 
 // ── Colour ────────────────────────────────────────────────────────────────────
@@ -112,6 +120,11 @@ struct DisplayStyle {
     uint16_t bgColor = 0x0000;  // RGB565 background (only used when hasBg)
     bool     hasBg   = false;   // draw an opaque background cell behind the text
     uint8_t  size    = 1;       // GFX text-size multiplier
+    // Which point of the text's GFX-metric box (x .. x + len×6×size) is the intended
+    // anchor. Pixel providers draw from x and ignore this; providers with their own
+    // fonts (Nextion shell) use it to keep centred/right-aligned text in place when
+    // their glyphs are wider or narrower than the 6×8 GFX font.
+    TextAlign align  = TextAlign::Left;
 };
 
 class DisplayProvider {
@@ -139,6 +152,30 @@ public:
     // component updates rather than pixel drawing (Nextion). The manager sends such
     // displays text/value widgets only and skips graphic primitives.
     virtual bool addressed() const { return false; }
+
+    // ── Retained-mode surfaces ───────────────────────────────────────────────
+    // A surface without a framebuffer (Nextion shell: every primitive is a UART
+    // command) can't afford a full repaint per frame. When retained() is true the
+    // manager skips the page-background rect, passes the colour via setBackground(),
+    // and brackets each widget/overlay with beginItem()/endItem() so the provider
+    // can diff frames and redraw only what changed.
+    virtual bool retained() const { return false; }
+    virtual void setBackground(uint16_t color) { (void)color; }
+    virtual void beginItem() {}
+    virtual void endItem() {}
+
+    // Called on every DisplayManager::loop() pass, independent of the render
+    // cadence — for input polling and link upkeep. Default no-op.
+    virtual void poll() {}
+
+    // Update the panel's own firmware/assets (Nextion .tft) from a file on LittleFS.
+    // Runs asynchronously in poll(); progress via panelUpdateStatus().
+    virtual bool startPanelUpdate(const String& path, String& error) {
+        (void)path;
+        error = "panel update not supported by this display type";
+        return false;
+    }
+    virtual void panelUpdateStatus(JsonObject out) const { out["state"] = "unsupported"; }
 
     // ── Drawing primitives ───────────────────────────────────────────────────
     // Bitmap providers (OLED + TFT) override these; text-only/remote displays leave

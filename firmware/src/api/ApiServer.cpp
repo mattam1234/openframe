@@ -778,6 +778,20 @@ void ApiServer::registerRoutes(AsyncWebServer& server) {
         [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
             ApiServer::instance().handleImageUploadChunk(request, data, len, index, total);
         });
+
+    // ── Display panel update (Nextion shell .tft) ─────────────────────────────
+    // POST streams the raw .tft to LittleFS (OF_PANEL_UPDATE_PATH) — never buffered
+    // whole — then hands it to the display, which flashes the panel from loop().
+    // GET ?display=<id> reports progress.
+    server.on("/api/panel-update", HTTP_GET, [](AsyncWebServerRequest* request) {
+        ApiServer::instance().sendPanelUpdateStatus(request);
+    });
+    server.on("/api/panel-update", HTTP_POST,
+        [](AsyncWebServerRequest*) {},
+        nullptr,
+        [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
+            ApiServer::instance().handlePanelUpdateChunk(request, data, len, index, total);
+        });
 }
 
 void ApiServer::registerWebSocket(AsyncWebServer& server) {
@@ -2117,6 +2131,64 @@ void ApiServer::handleImageUploadChunk(AsyncWebServerRequest* request, uint8_t* 
 #endif
 }
 
+void ApiServer::handlePanelUpdateChunk(AsyncWebServerRequest* request, uint8_t* data,
+                                       size_t len, size_t index, size_t total) {
+    if (index == 0) {
+        if (!requireAuth(request)) return;
+        const String id = request->hasParam("display") ? request->getParam("display")->value() : String("");
+        if (!id.length()) { sendError(request, 400, "Missing display parameter"); return; }
+        // Replace any earlier staged file first, then check the space it would need.
+        LittleFS.remove(OF_PANEL_UPDATE_PATH);
+        const size_t freeBytes = LittleFS.totalBytes() - LittleFS.usedBytes();
+        if (total == 0 || total + 16 * 1024 > freeBytes) {
+            sendError(request, 507, "Not enough filesystem space for this file ("
+                                    + String(total) + " bytes, " + String(freeBytes) + " free)");
+            return;
+        }
+        File* f = new File(LittleFS.open(OF_PANEL_UPDATE_PATH, "w"));
+        if (!f || !*f) { delete f; sendError(request, 500, "Could not open staging file"); return; }
+        request->_tempObject = f;
+        request->onDisconnect([request]() {
+            File* tf = static_cast<File*>(request->_tempObject);
+            if (tf) { tf->close(); delete tf; request->_tempObject = nullptr; }
+        });
+    }
+    File* f = static_cast<File*>(request->_tempObject);
+    if (!f) return;
+    if (len && f->write(data, len) != len) {
+        f->close(); delete f; request->_tempObject = nullptr;
+        LittleFS.remove(OF_PANEL_UPDATE_PATH);
+        sendError(request, 500, "Write failed (filesystem full?)");
+        return;
+    }
+    if (index + len == total) {
+        f->close();
+        delete f;
+        request->_tempObject = nullptr;
+        const String id = request->getParam("display")->value();
+        String error;
+        if (!DisplayManager::instance().startPanelUpdate(id, OF_PANEL_UPDATE_PATH, error)) {
+            LittleFS.remove(OF_PANEL_UPDATE_PATH);
+            sendError(request, 409, error);
+            return;
+        }
+        JsonDocument res;
+        res["ok"]    = true;
+        res["bytes"] = total;
+        sendJson(request, res);
+    }
+}
+
+void ApiServer::sendPanelUpdateStatus(AsyncWebServerRequest* request) const {
+    const String id = request->hasParam("display") ? request->getParam("display")->value() : String("");
+    JsonDocument doc;
+    if (!DisplayManager::instance().panelUpdateStatus(id, doc.to<JsonObject>())) {
+        sendError(request, 404, "Unknown or inactive display");
+        return;
+    }
+    sendJson(request, doc);
+}
+
 void ApiServer::handleInputsUpdate(AsyncWebServerRequest* request, const String& body) {
     JsonDocument source;
     if (deserializeJson(source, body)) {
@@ -2507,6 +2579,16 @@ void ApiServer::handleDisplaysUpdate(AsyncWebServerRequest* request, const Strin
             if (item["tx_pin"].is<int>()) out["tx_pin"] = item["tx_pin"].as<int>();
             if (item["baud_rate"].is<int>()) out["baud_rate"] = item["baud_rate"].as<int>();
             if (item["uart_num"].is<int>()) out["uart_num"] = item["uart_num"].as<int>();
+            // Nextion shell: rate to switch the panel to after connecting, and the
+            // pixel height of each font in the shell .tft (by font id).
+            if (item["fast_baud"].is<int>()) out["fast_baud"] = item["fast_baud"].as<int>();
+            if (item["font_heights"].is<JsonArrayConst>()) {
+                JsonArray fh = out["font_heights"].to<JsonArray>();
+                for (JsonVariantConst h : item["font_heights"].as<JsonArrayConst>()) {
+                    const int v = h.as<int>();
+                    if (v > 0 && v < 256) fh.add(v);
+                }
+            }
         }
 
         if (!StorageManager::instance().writeJson(OF_DISPLAYS_PATH, cfgDoc)) {

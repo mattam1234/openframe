@@ -74,6 +74,8 @@ const routes = {
     ] },
   ] }),
   '/api/variables': () => ({ variables }),
+  // Nextion shell panel update: report an instantly finished update.
+  '/api/panel-update': () => ({ state: 'done', message: 'done', progress: 100, connected: true }),
   '/api/actions': () => ({ actions: [] }),
   '/api/macros': () => ({ macros: [] }),
   '/api/scenes': () => ({ scenes: [] }),
