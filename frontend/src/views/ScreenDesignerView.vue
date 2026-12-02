@@ -643,7 +643,7 @@ const selectedWidget = computed(() =>
 
 // Colour panels (TFT) get full colour; monochrome panels (OLED) map any non-black
 // colour to "on". Used to tint the preview and hint in the inspector.
-const COLOR_TYPES = ['st7789', 'ili9341', 'ili9342']
+const COLOR_TYPES = ['st7789', 'ili9341', 'ili9342', 'nextion_shell']
 const isColorDisplay = computed(() => COLOR_TYPES.includes((activeDisplay.value.type || '').toLowerCase()))
 
 // On a monochrome panel everything renders as the "on" colour; mimic that in the

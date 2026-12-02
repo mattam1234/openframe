@@ -48,6 +48,9 @@ private:
     void handleImageDelete(AsyncWebServerRequest* request);
     void handleImageUploadChunk(AsyncWebServerRequest* request, uint8_t* data,
                                 size_t len, size_t index, size_t total);
+    void handlePanelUpdateChunk(AsyncWebServerRequest* request, uint8_t* data,
+                                size_t len, size_t index, size_t total);
+    void sendPanelUpdateStatus(AsyncWebServerRequest* request) const;
     void sendActions(AsyncWebServerRequest* request) const;
     void sendMacros(AsyncWebServerRequest* request) const;
     void sendScenes(AsyncWebServerRequest* request) const;

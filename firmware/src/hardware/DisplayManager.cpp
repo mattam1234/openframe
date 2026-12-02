@@ -4,6 +4,7 @@
 #include "../managers/TimeManager.h"  // DateTime widget formatting
 #include "TouchManager.h"             // button widgets publish their touch zones here
 #include "OutputManager.h"            // buzzer "tick" feedback on interactive taps
+#include "NextionShellDisplay.h"      // ESP-drawn Nextion ("nextion_shell")
 #include <time.h>
 #include <math.h>
 
@@ -1699,6 +1700,7 @@ void DisplayManager::loop() {
         reloadPages();
     }
     const uint32_t nowMs = millis();
+    pollDisplays();                    // input + link upkeep, every pass (not tied to renders)
     updateNightAndBrightness(nowMs);   // no-op between the ~10 s checks
     advanceRotations(nowMs);
     renderDisplays(nowMs);
@@ -1849,6 +1851,14 @@ void DisplayManager::registerBuiltInDisplays() {
             return std::unique_ptr<DisplayProvider>(new NextionDisplayProvider());
         });
     }
+    // Nextion running the OpenFrame shell .tft: the ESP draws every widget and reads
+    // raw touch (see NextionShellDisplay.h). The component-based "nextion" stays for
+    // panels with their own HMI-editor GUI.
+    if (!_registry.count("nextion_shell")) {
+        registerDisplay("nextion_shell", []() {
+            return std::unique_ptr<DisplayProvider>(new NextionShellDisplayProvider());
+        });
+    }
 }
 
 bool DisplayManager::loadConfig() {
@@ -1943,6 +1953,12 @@ bool DisplayManager::loadConfig() {
         cfg.txPin             = static_cast<int8_t>(readInt16(item["tx_pin"], -1));
         cfg.baudRate          = item["baud_rate"] | static_cast<uint32_t>(9600);
         cfg.uartNum           = readUint8(item["uart_num"], 2);
+        cfg.fastBaud          = item["fast_baud"] | static_cast<uint32_t>(921600);
+        cfg.fontHeights.clear();
+        for (JsonVariantConst h : item["font_heights"].as<JsonArrayConst>()) {
+            const int v = h.as<int>();
+            if (v > 0 && v < 256) cfg.fontHeights.push_back(static_cast<uint8_t>(v));
+        }
 
         cfg.id = ensureUniqueId(cfg.id, cfg.type);
 
@@ -2181,6 +2197,33 @@ void DisplayManager::applyBrightness(DisplayInstance& display) {
     }
 }
 
+void DisplayManager::pollDisplays() {
+    of_lock_guard<of_recursive_mutex> lk(_mtx);
+    for (auto& display : _displays) {
+        if (display.provider) display.provider->poll();
+    }
+}
+
+bool DisplayManager::startPanelUpdate(const String& displayId, const String& path, String& error) {
+    of_lock_guard<of_recursive_mutex> lk(_mtx);
+    for (auto& display : _displays) {
+        if (display.config.id != displayId || !display.provider) continue;
+        return display.provider->startPanelUpdate(path, error);
+    }
+    error = "unknown or inactive display: " + displayId;
+    return false;
+}
+
+bool DisplayManager::panelUpdateStatus(const String& displayId, JsonObject out) const {
+    of_lock_guard<of_recursive_mutex> lk(_mtx);
+    for (const auto& display : _displays) {
+        if (display.config.id != displayId || !display.provider) continue;
+        display.provider->panelUpdateStatus(out);
+        return true;
+    }
+    return false;
+}
+
 void DisplayManager::renderDisplays(uint32_t nowMs) {
     // Hold the lock for the whole pass: renderDisplay touches _displays, _pages, the
     // image cache and the sparkline history, all of which a web-task reload/evict can
@@ -2208,9 +2251,13 @@ void DisplayManager::renderDisplay(DisplayInstance& display, uint32_t nowMs) {
     }
 
     display.provider->clear();
+    // Retained surfaces (no framebuffer) get the background as state and each widget
+    // bracketed, so they can redraw only what changed (see DisplayProvider::retained).
+    const bool retained = display.provider->retained();
+    if (retained) display.provider->setBackground(page && page->hasBg ? page->bgColor : 0x0000);
     if (page) {
         // Page background (colour panels; mono fills a box, usually left off).
-        if (page->hasBg) {
+        if (page->hasBg && !retained) {
             display.provider->drawRectShape(0, 0, display.config.width, display.config.height,
                                             page->bgColor, /*filled=*/true);
         }
@@ -2232,7 +2279,9 @@ void DisplayManager::renderDisplay(DisplayInstance& display, uint32_t nowMs) {
             const bool pressed = isInteractiveType(widget.type)
                               && widget.id == _pressedWidgetId
                               && display.config.id == _pressedDisplayId;
+            if (retained) display.provider->beginItem();
             renderWidget(*display.provider, widget, display.config.width, display.config.height, pressed);
+            if (retained) display.provider->endItem();
         }
     }
     // Notification overlay: drawn on top of the page content, then the finished
@@ -2244,7 +2293,9 @@ void DisplayManager::renderDisplay(DisplayInstance& display, uint32_t nowMs) {
         const int16_t overlayY = static_cast<int16_t>(display.config.height > 8
                                     ? static_cast<int16_t>(display.config.height) - 8
                                     : 0);
+        if (retained) display.provider->beginItem();
         display.provider->drawWidget("_notif", 0, overlayY, _notifMessage, 1);
+        if (retained) display.provider->endItem();
     } else if (_notifMessage.length() && nowMs >= _notifExpireMs) {
         // Overlay expired — this frame is already drawn without it.
         _notifMessage  = "";
@@ -2374,6 +2425,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
             DisplayStyle s;
             s.color = w.color; s.bgColor = w.bgColor; s.hasBg = w.hasBg;
             s.size  = w.textSize ? w.textSize : 1;
+            s.align = w.align;
             p.drawTextStyled(x, w.y, text, s);
             break;
         }
@@ -2440,6 +2492,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
             const int16_t textH = static_cast<int16_t>(8 * size);
             DisplayStyle s;
             s.color = w.color; s.bgColor = w.bgColor; s.hasBg = false; s.size = size;
+            s.align = TextAlign::Center;
             p.drawTextStyled(static_cast<int16_t>(w.x + (bw - textW) / 2),
                              static_cast<int16_t>(w.y + (bh - textH) / 2), w.text, s);
             break;
@@ -2465,6 +2518,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
             const int16_t tw = static_cast<int16_t>(label.length()) * 6 * size;
             const int16_t th = static_cast<int16_t>(8 * size);
             DisplayStyle s; s.color = pressed ? w.bgColor : w.color; s.size = size;
+            s.align = TextAlign::Center;
             p.drawTextStyled(static_cast<int16_t>(bx + (bw - tw) / 2),
                              static_cast<int16_t>(by + (bh - th) / 2), label, s);
             break;
@@ -2504,6 +2558,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
                 int16_t tx = static_cast<int16_t>(kx - tw / 2);
                 if (tx < 0) tx = 0;
                 DisplayStyle s; s.color = w.color; s.size = size;
+                s.align = TextAlign::Center;
                 p.drawTextStyled(tx, static_cast<int16_t>(by - 8 * size - 1), val, s);
             }
             break;
@@ -2527,6 +2582,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
             String val = resolveWidgetText(w);
             const int16_t tw = static_cast<int16_t>(val.length()) * 6 * size;
             DisplayStyle s; s.color = w.color; s.size = size;
+            s.align = TextAlign::Center;
             p.drawTextStyled(static_cast<int16_t>(bx + (bw - tw) / 2),
                              static_cast<int16_t>(midY - 4 * size), val, s);
             break;

@@ -309,9 +309,47 @@
               <template v-if="isUartDisplay(disp.type)">
                 <v-select v-model="disp.rx_pin" :items="ioPins" label="RX pin" density="compact" variant="outlined" hide-details clearable />
                 <v-select v-model="disp.tx_pin" :items="ioPins" label="TX pin" density="compact" variant="outlined" hide-details clearable />
-                <v-text-field v-model.number="disp.baud_rate" label="Baud rate" placeholder="9600" type="number" density="compact" variant="outlined" hide-details />
+                <v-text-field v-model.number="disp.baud_rate" label="Baud rate" :placeholder="disp.type === SHELL_TYPE ? '115200' : '9600'" type="number" density="compact" variant="outlined" hide-details />
+              </template>
+              <!-- Nextion shell (ESP-drawn): link speed + the shell .tft's fonts -->
+              <template v-if="disp.type === SHELL_TYPE">
+                <v-text-field v-model.number="disp.fast_baud" label="Fast baud (0 = off)" placeholder="921600" type="number" density="compact" variant="outlined" hide-details />
+                <v-text-field
+                  :model-value="formatFontHeights(disp.font_heights)"
+                  label="Shell font heights (px)"
+                  :placeholder="formatFontHeights(DEFAULT_FONT_HEIGHTS)"
+                  density="compact" variant="outlined" hide-details
+                  @update:model-value="(v) => setFontHeights(disp, v)"
+                />
               </template>
               <v-switch v-model="disp.enabled" label="Enabled" density="compact" color="indigo" hide-details inset />
+            </div>
+            <!-- Nextion shell: upload a .tft to the panel through the device -->
+            <div v-if="disp.type === SHELL_TYPE" class="ld-fields ld-panel-update">
+              <v-file-input
+                v-model="panelFiles[disp.id]"
+                accept=".tft"
+                label="Panel firmware (.tft)"
+                density="compact" variant="outlined" hide-details
+                prepend-icon="mdi-monitor-arrow-down"
+                :disabled="panelBusy(disp.id)"
+              />
+              <v-btn
+                color="indigo" variant="tonal" size="small"
+                :loading="panelBusy(disp.id)"
+                :disabled="!panelFiles[disp.id] || !disp.id"
+                @click="updatePanel(disp.id)"
+              >Update panel</v-btn>
+              <div v-if="panelStatus[disp.id]" class="ld-panel-status">
+                <v-progress-linear
+                  v-if="panelBusy(disp.id)"
+                  :model-value="panelStatus[disp.id].progress || 0"
+                  color="indigo" height="6" rounded
+                />
+                <span :class="panelStatus[disp.id].state === 'error' ? 'text-error' : 'text-medium-emphasis'">
+                  {{ panelStatus[disp.id].text }}
+                </span>
+              </div>
             </div>
             <!-- F4: cycle through this display's pages on a timer. Page order comes
                  from the Screen Designer; without an explicit order, pages rotate in
@@ -415,6 +453,14 @@ import { computed, onMounted, ref } from 'vue'
 import api from '../api/client'
 import { minutesToHhmm, hhmmToMinutes } from '../lib/timeFormat'
 import { pinItems } from '../utils/boardPins'
+import {
+  DEFAULT_FONT_HEIGHTS,
+  SHELL_TYPE,
+  describePanelUpdate,
+  formatFontHeights,
+  panelUpdateFinished,
+  parseFontHeights,
+} from '../lib/nextionShell'
 import { useRestartStore } from '../stores/restart'
 
 const loading = ref(false)
@@ -482,6 +528,7 @@ const displayTypes = [
   { title: 'ST7789 TFT — incl. 1.14" 240×135 (SPI)', value: 'st7789' },
   { title: 'ILI9341 / ILI9342 TFT — 320×240 (SPI)', value: 'ili9341' },
   { title: 'Nextion (UART)', value: 'nextion' },
+  { title: 'Nextion — drawn by OpenFrame (shell .tft, UART)', value: SHELL_TYPE },
 ]
 const rotationItems = [
   { title: '0°', value: 0 },
@@ -686,7 +733,58 @@ function isOledDisplay(type) {
 }
 
 function isUartDisplay(type) {
-  return type === 'nextion'
+  return type === 'nextion' || type === SHELL_TYPE
+}
+
+function setFontHeights(disp, text) {
+  const list = parseFontHeights(text)
+  if (list.length) disp.font_heights = list
+  else delete disp.font_heights   // empty → the OpenFrame shell's default fonts
+}
+
+// ── Nextion shell: panel (.tft) update ──────────────────────────────────────
+// The file is streamed to the device, which then flashes the panel from its main
+// loop; progress is polled from /api/panel-update.
+const panelFiles = ref({})
+const panelStatus = ref({})
+
+function panelBusy(id) {
+  const st = panelStatus.value[id]
+  return !!st && !st.finished
+}
+
+async function updatePanel(id) {
+  const picked = panelFiles.value[id]
+  const file = Array.isArray(picked) ? picked[0] : picked
+  if (!file) return
+  panelStatus.value[id] = { state: 'sending', progress: 0, text: `Sending ${file.name} to the device…`, finished: false }
+  try {
+    await api.panelUpdate.upload(id, file)
+  } catch (err) {
+    panelStatus.value[id] = { state: 'error', text: err.message || 'Upload failed', finished: true }
+    return
+  }
+  // Poll until the device reports done/error (a 1 MB .tft takes ~1.5 min at 115200).
+  const deadline = Date.now() + 15 * 60 * 1000
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000))
+    let st
+    try {
+      st = await api.panelUpdate.status(id)
+    } catch {
+      continue   // device busy / transient — keep polling
+    }
+    panelStatus.value[id] = {
+      ...st,
+      text: describePanelUpdate(st),
+      finished: panelUpdateFinished(st),
+    }
+    if (panelUpdateFinished(st)) {
+      if (st.state === 'done') panelFiles.value[id] = null
+      return
+    }
+  }
+  panelStatus.value[id] = { state: 'error', text: 'Timed out waiting for the panel update', finished: true }
 }
 
 onMounted(() => {
@@ -743,6 +841,8 @@ onMounted(() => {
 .ld-id :deep(input) { font-weight: 600; font-size: 0.95rem; }
 
 .ld-fields { display: flex; flex-direction: column; gap: 0.6rem; }
+.ld-panel-update { margin-top: 0.6rem; }
+.ld-panel-status { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; }
 
 /* "Add" ghost tile matches a card's footprint. */
 .ld-add {

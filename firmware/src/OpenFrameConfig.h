@@ -46,6 +46,8 @@
 #define OF_TEMPLATES_PATH "/templates"
 #define OF_DISPLAY_PAGES_PATH "/pages"
 #define OF_IMAGES_PATH "/images"
+// Staging file for a display panel update (Nextion shell .tft), removed once flashed.
+#define OF_PANEL_UPDATE_PATH "/panel.tft"
 #define OF_ACTIONS_PATH "/actions.json"
 #define OF_MACROS_PATH "/macros.json"
 #define OF_SCENES_PATH "/scenes.json"
@@ -67,12 +69,25 @@
 // "Constrained" boards have a small heap and/or a single core and cannot afford
 // the full set of in-RAM buffers, the live log-over-WebSocket firehose, or every
 // optional driver compiled in. The ESP8266 (~80 KB heap, ~25 KB free at boot) and
-// the single-core ESP32-C3 (flash ~81% full) both qualify. Everything below is
-// `#ifndef`-guarded so platformio.ini build_flags can override per board.
-#if defined(ESP8266_BOARD) || defined(ESP32C3_BOARD)
+// the single-core ESP32-C3 (flash ~81% full) both qualify, as does the "lite"
+// classic-ESP32 build (OF_LITE: 4 MB flash, no PSRAM — see [env:esp32lite]).
+// Everything below is `#ifndef`-guarded so platformio.ini build_flags can override
+// per board.
+#if defined(ESP8266_BOARD) || defined(ESP32C3_BOARD) || defined(OF_LITE)
     #define OF_CONSTRAINED 1
 #else
     #define OF_CONSTRAINED 0
+#endif
+
+// BLE-HID keyboard output on the classic ESP32 (NimBLE + ESP32-BLE-Keyboard). It is
+// the single largest IRAM/heap consumer on that part, so the lite build drops it —
+// the libraries are then not linked either (see [env:esp32lite] lib_deps).
+#ifndef OF_ENABLE_BLE_HID
+    #if defined(OF_LITE)
+        #define OF_ENABLE_BLE_HID 0
+    #else
+        #define OF_ENABLE_BLE_HID 1
+    #endif
 #endif
 
 // Ring buffer sizes — each LogEntry / action-history record holds Arduino Strings,
@@ -288,6 +303,17 @@
         #define OF_ENABLE_TLS 0
     #else
         #define OF_ENABLE_TLS 1
+    #endif
+#endif
+
+// Serial command console (managers/SerialConsole): lets tools/nextion_usb_update.py
+// update a Nextion shell panel over the USB cable, without WiFi. ESP32 family only —
+// on the ESP8266, UART0 may be the classic Nextion's link.
+#ifndef OF_ENABLE_SERIAL_CONSOLE
+    #if defined(ESP32)
+        #define OF_ENABLE_SERIAL_CONSOLE 1
+    #else
+        #define OF_ENABLE_SERIAL_CONSOLE 0
     #endif
 #endif
 

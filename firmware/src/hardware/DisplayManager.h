@@ -129,6 +129,12 @@ public:
     // next render without a reboot (called by the image upload/delete endpoints).
     void evictImage(const String& name);
 
+    // Update a display panel's own firmware/assets (Nextion shell: a .tft staged on
+    // LittleFS). Only queues the request — the provider streams it from loop(). Safe
+    // from any task. Status is filled into `out` (false = no such active display).
+    bool startPanelUpdate(const String& displayId, const String& path, String& error);
+    bool panelUpdateStatus(const String& displayId, JsonObject out) const;
+
     // Report what each active display is currently showing — geometry, the
     // active page, and every widget's resolved text — so the CMS can
     // reconstruct a live preview without a framebuffer. Bounded so the JSON
@@ -209,6 +215,7 @@ private:
     // (22:00→07:00). An empty window (start == end) is never "night".
     static bool inNightWindow(uint16_t nowMin, uint16_t startMin, uint16_t endMin);
     void renderDisplays(uint32_t nowMs);
+    void pollDisplays();   // provider->poll() for every display (loop task)
     void renderDisplay(DisplayInstance& display, uint32_t nowMs);
     void onVariableChanged(const String& variableId);
 

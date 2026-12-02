@@ -1,6 +1,7 @@
 #include "HidManager.h"
 #include <vector>
 #include "../core/Logger.h"
+#include "../OpenFrameConfig.h"
 
 namespace {
 constexpr const char* TAG = "HidMgr";
@@ -21,7 +22,7 @@ HidManager& HidManager::instance() {
     static USBHIDConsumerControl sConsumer;
     #define OF_HID_ACTIVE 1
     #define OF_HID_USB    1
-#elif defined(ESP32_BOARD)
+#elif defined(ESP32_BOARD) && OF_ENABLE_BLE_HID
     #include <BleKeyboard.h>
     static BleKeyboard sBle("OpenFrame", "Wagenaar Engineering", 100);
     #define OF_HID_ACTIVE 1
