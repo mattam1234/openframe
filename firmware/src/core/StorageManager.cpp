@@ -149,11 +149,25 @@ bool updateBackupIndex(Preferences& prefs, const String& path) {
     return prefs.putString(STORAGE_BACKUP_INDEX_KEY, out) == out.length();
 }
 
+bool purgeJsonBackupFromNvs(const String& path);
+
 bool backupJsonToNvs(const String& path, const JsonDocument& doc) {
     if (!shouldBackupJson(path)) return true;
 
     String body;
     serializeJson(doc, body);
+
+    // An NVS string holds at most 4000 bytes (incl. the terminator) and needs one
+    // 32-byte entry per 32 bytes. Check both up front: on arduino-esp32 2.0.x a
+    // failing putString() logs through nvs_error(), which returns a wild pointer
+    // for ESP_ERR_NVS_VALUE_TOO_LONG / NOT_ENOUGH_SPACE and crashes the device
+    // (LoadProhibited in strlen). Too big to back up → drop any stale copy instead,
+    // so a later restore can't bring back an outdated version of the file.
+    constexpr size_t kNvsMaxString = 3999;
+    if (body.length() > kNvsMaxString) {
+        purgeJsonBackupFromNvs(path);
+        return false;
+    }
 
     Preferences prefs;
     if (!prefs.begin(STORAGE_BACKUP_NS, false)) {
@@ -161,6 +175,12 @@ bool backupJsonToNvs(const String& path, const JsonDocument& doc) {
     }
 
     const String key = backupKeyForPath(path);
+    const size_t needEntries = (body.length() + 1 + 31) / 32 + 2;   // data + header + index slack
+    if (prefs.freeEntries() < needEntries) {
+        prefs.end();
+        purgeJsonBackupFromNvs(path);
+        return false;
+    }
     const bool ok = prefs.putString(key.c_str(), body) == body.length();
     const bool indexed = ok && updateBackupIndex(prefs, path);
     prefs.end();

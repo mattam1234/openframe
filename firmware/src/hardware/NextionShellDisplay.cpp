@@ -183,13 +183,15 @@ void NextionShellDisplayProvider::endItem() {
     uint32_t h = 2166136261u;
     int16_t x0 = INT16_MAX, y0 = INT16_MAX, x1 = INT16_MIN, y1 = INT16_MIN;
     for (uint16_t i = it.first; i < it.first + it.count; ++i) {
-        const Prim& p = _prims[i];
+        Prim& p = _prims[i];
         const int16_t f[] = {p.kind, p.font, p.xcen, p.solid, p.a, p.b, p.c, p.d,
                              static_cast<int16_t>(p.color), static_cast<int16_t>(p.bg)};
-        h = fnv(h, f, sizeof(f));
-        if (p.textLen) h = fnv(h, _text.data() + p.textOff, p.textLen);
-        if (p.kind == P_IMAGE)  h = fnv(h, p.data, static_cast<size_t>(p.c) * p.d * 2);
-        if (p.kind == P_BITMAP) h = fnv(h, p.data, static_cast<size_t>((p.c + 7) / 8) * p.d);
+        uint32_t ph = fnv(2166136261u, f, sizeof(f));
+        if (p.textLen) ph = fnv(ph, _text.data() + p.textOff, p.textLen);
+        if (p.kind == P_IMAGE)  ph = fnv(ph, p.data, static_cast<size_t>(p.c) * p.d * 2);
+        if (p.kind == P_BITMAP) ph = fnv(ph, p.data, static_cast<size_t>((p.c + 7) / 8) * p.d);
+        p.ph = ph;
+        h = fnv(h, &ph, sizeof(ph));
         const Rect r = primBox(p);
         if (r.w <= 0 || r.h <= 0) continue;
         x0 = min(x0, r.x); y0 = min(y0, r.y);
@@ -465,81 +467,207 @@ void NextionShellDisplayProvider::fullRedraw() {
     _needFull = false;
 }
 
+namespace {
+bool contains(int16_t ox, int16_t oy, int16_t ow, int16_t oh,
+              int16_t ix, int16_t iy, int16_t iw, int16_t ih) {
+    return ix >= ox && iy >= oy && ix + iw <= ox + ow && iy + ih <= oy + oh;
+}
+}  // namespace
+
+bool NextionShellDisplayProvider::opaque(const Prim& p) const {
+    return p.kind == P_FILL || p.kind == P_IMAGE || (p.kind == P_TEXT && p.solid);
+}
+
+// Colour showing at `r` just below primitive k: the topmost earlier fill that covers
+// all of `r` (else the page background). Returns the index above that fill — the
+// primitives from there to k that touch `r` must be repainted after erasing to it.
+size_t NextionShellDisplayProvider::underlay(const Rect& r, size_t k, uint16_t& color) const {
+    for (size_t j = k; j-- > 0;) {
+        const Prim& p = _prims[j];
+        if (p.kind != P_FILL) continue;
+        if (contains(p.a, p.b, p.c, p.d, r.x, r.y, r.w, r.h)) { color = p.color; return j + 1; }
+    }
+    color = _bg;
+    return 0;
+}
+
+// Repaint primitives [from, to) where they touch `rects`, in z-order. Fills are clipped
+// to the rects (repainting a fill over itself doesn't flicker); anything else is drawn
+// whole and its box joins `rects`, so what lies above it is repainted too.
+void NextionShellDisplayProvider::repaintBelow(size_t from, size_t to, std::vector<Rect>& rects) {
+    for (size_t j = from; j < to && rects.size() <= 64; ++j) {
+        const Prim& p  = _prims[j];
+        const Rect  pb = primBox(p);
+        if (p.kind == P_FILL) {
+            const size_t nr = rects.size();
+            for (size_t d = 0; d < nr; ++d)
+                if (intersects(pb.x, pb.y, pb.w, pb.h, rects[d].x, rects[d].y, rects[d].w, rects[d].h))
+                    emitFillClipped(p, rects[d]);
+            continue;
+        }
+        bool hit = false;
+        for (const Rect& r : rects) hit |= intersects(pb.x, pb.y, pb.w, pb.h, r.x, r.y, r.w, r.h);
+        if (hit) { emitPrim(p); rects.push_back(pb); }
+    }
+}
+
+// Transparent text over a single flat colour is sent as solid text in that colour:
+// xstr then replaces the old string in one command instead of erase + redraw.
+void NextionShellDisplayProvider::resolveTextBackgrounds() {
+    for (size_t k = 0; k < _prims.size(); ++k) {
+        Prim& t = _prims[k];
+        if (t.kind != P_TEXT || t.solid) continue;
+        // Solid text below with the same background (e.g. a neighbouring label whose
+        // generous box overlaps ours) is passed over: both boxes are that colour.
+        size_t j = k;
+        bool found = false, blocked = false, haveReq = false;
+        uint16_t req = 0, colour = _bg;
+        while (j-- > 0) {
+            const Prim& p  = _prims[j];
+            const Rect  pb = primBox(p);
+            if (!intersects(pb.x, pb.y, pb.w, pb.h, t.a, t.b, t.c, t.d)) continue;
+            if (p.kind == P_TEXT && p.solid) {
+                if (haveReq && p.bg != req) { blocked = true; break; }
+                req = p.bg; haveReq = true;
+                continue;
+            }
+            if (p.kind == P_FILL && contains(p.a, p.b, p.c, p.d, t.a, t.b, t.c, t.d)) {
+                colour = p.color; found = true;
+            } else {
+                blocked = true;   // something else shows through: stay transparent
+            }
+            break;
+        }
+        (void)found;
+        if (!blocked && (!haveReq || req == colour)) {
+            t.bg = colour;
+            t.solid = 1;
+        }
+    }
+}
+
+// Remove an old primitive from the screen just before position k is (re)drawn: paint
+// its area in the colour that should show there, then restore what lies in between.
+// Where the replacement primitive is opaque and covers part of the old one, that part
+// is left alone — the replacement overwrites it without a visible blank.
+void NextionShellDisplayProvider::eraseOld(const Prim& old, size_t k, const Prim* repl,
+                                           std::vector<Rect>& dmg) {
+    const Rect ob = primBox(old);
+    if (ob.w <= 0 || ob.h <= 0) return;
+    char b[64];
+
+    const bool thin = old.kind == P_LINE || old.kind == P_RECT || old.kind == P_CIRCLE;
+    if (thin) {
+        // Retrace the old outline in the underlying colour: only its own pixels change.
+        uint16_t u;
+        const size_t from = underlay(ob, k, u);
+        switch (old.kind) {
+            case P_LINE:   snprintf(b, sizeof(b), "line %d,%d,%d,%d,%u", old.a, old.b, old.c, old.d, u); break;
+            case P_RECT:   snprintf(b, sizeof(b), "draw %d,%d,%d,%d,%u", old.a, old.b, old.a + old.c - 1, old.b + old.d - 1, u); break;
+            default:       snprintf(b, sizeof(b), "cir %d,%d,%d,%u", old.a, old.b, old.c, u); break;
+        }
+        cmd(b);
+        std::vector<Rect> rs(1, ob);
+        repaintBelow(from, k, rs);
+        dmg.insert(dmg.end(), rs.begin(), rs.end());
+        return;
+    }
+
+    // Area-type primitive: the old box minus what an opaque replacement will cover.
+    std::vector<Rect> parts(1, ob);
+    if (repl && opaque(*repl)) {
+        const Rect nb = primBox(*repl);
+        std::vector<Rect> out;
+        for (const Rect& r : parts) {
+            if (!intersects(r.x, r.y, r.w, r.h, nb.x, nb.y, nb.w, nb.h)) { out.push_back(r); continue; }
+            const int16_t ix0 = max(r.x, nb.x), iy0 = max(r.y, nb.y);
+            const int16_t ix1 = min<int16_t>(r.x + r.w, nb.x + nb.w), iy1 = min<int16_t>(r.y + r.h, nb.y + nb.h);
+            if (iy0 > r.y)          out.push_back(Rect{r.x, r.y, r.w, static_cast<int16_t>(iy0 - r.y)});
+            if (iy1 < r.y + r.h)    out.push_back(Rect{r.x, iy1, r.w, static_cast<int16_t>(r.y + r.h - iy1)});
+            if (ix0 > r.x)          out.push_back(Rect{r.x, iy0, static_cast<int16_t>(ix0 - r.x), static_cast<int16_t>(iy1 - iy0)});
+            if (ix1 < r.x + r.w)    out.push_back(Rect{ix1, iy0, static_cast<int16_t>(r.x + r.w - ix1), static_cast<int16_t>(iy1 - iy0)});
+        }
+        parts.swap(out);
+    }
+    for (const Rect& r : parts) {
+        uint16_t u;
+        const size_t from = underlay(r, k, u);
+        Prim f{};
+        f.kind = P_FILL; f.a = r.x; f.b = r.y; f.c = r.w; f.d = r.h; f.color = u;
+        emitPrim(f);
+        std::vector<Rect> rs(1, r);
+        repaintBelow(from, k, rs);
+        dmg.insert(dmg.end(), rs.begin(), rs.end());
+    }
+}
+
 void NextionShellDisplayProvider::present() {
     if (_inItem) endItem();
     if (_link != L_READY) {   // nothing to draw on (yet): repaint everything once we're connected
         _needFull = true;
         return;
     }
-    // The link is still busy with earlier frames: skip this one. _shown describes what
-    // is queued, so the next render's diff is still exact — nothing is lost, and the
-    // queue can't grow past roughly one frame's worth of commands.
+    // The link is still busy with earlier frames: skip this one. _oldItems describes
+    // what is queued, so the next render's diff is still exact — nothing is lost, and
+    // the queue can't grow past roughly one frame's worth of commands.
     if (_txq.size() - _txqHead > kQueueMax) {
         pump();
         return;
     }
 
+    resolveTextBackgrounds();
+
     const size_t n = _items.size();
-    if (_needFull || _bg != _shownBg || n != _shown.size()) {
+    if (_needFull || _bg != _shownBg || n != _oldItems.size()) {
         fullRedraw();
     } else {
+        // Walk the frame in z-order, primitive by primitive. A changed primitive has its
+        // old version erased to whatever lies beneath it (not to the page background),
+        // then is drawn; unchanged primitives are repainted only where something below
+        // them changed (`dmg`). Nothing on screen goes blank in between.
         std::vector<Rect> dmg;
-        std::vector<uint8_t> changed(n, 0);
-        for (size_t i = 0; i < n; ++i) {
-            const Rect& o = _shown[i].box;
-            const Rect& c = _items[i].box;
-            if (_shown[i].hash == _items[i].hash && o.x == c.x && o.y == c.y && o.w == c.w && o.h == c.h) continue;
-            changed[i] = 1;
-            if (o.w > 0 && o.h > 0) dmg.push_back(o);
-            if (c.w > 0 && c.h > 0) dmg.push_back(c);
-        }
-        if (!dmg.empty()) {
-            if (dmg.size() > 24) {
-                fullRedraw();
-            } else {
-                // 1. Erase the damaged areas to the page background.
-                for (const Rect& r : dmg) {
-                    Prim bgFill{};
-                    bgFill.kind = P_FILL;
-                    bgFill.a = r.x; bgFill.b = r.y; bgFill.c = r.w; bgFill.d = r.h; bgFill.color = _bg;
-                    emitPrim(bgFill);
-                }
-                // 2. Repaint in z-order: changed items fully; unchanged items only where
-                //    they touch the damage. Filled rects are clipped to it (so a full-screen
-                //    card doesn't cascade); other primitives redraw whole and their area
-                //    joins the damage, so anything above them is repainted too.
-                for (size_t i = 0; i < n && dmg.size() <= 64; ++i) {
-                    const Item& it = _items[i];
-                    if (changed[i]) {
-                        for (uint16_t k = it.first; k < it.first + it.count; ++k) emitPrim(_prims[k]);
-                        continue;
+        for (size_t i = 0; i < n && dmg.size() <= 64; ++i) {
+            const Item& it = _items[i];
+            const Item& ot = _oldItems[i];
+            const bool itemChanged = it.hash != ot.hash || it.box.x != ot.box.x || it.box.y != ot.box.y
+                                  || it.box.w != ot.box.w || it.box.h != ot.box.h;
+            const uint16_t cnt = max(it.count, itemChanged ? ot.count : it.count);
+            for (uint16_t j = 0; j < cnt; ++j) {
+                const bool   hasNew = j < it.count;
+                const bool   hasOld = itemChanged && j < ot.count;
+                const size_t k      = it.first + (hasNew ? j : it.count);
+                const Prim*  np     = hasNew ? &_prims[k] : nullptr;
+                const Prim*  op     = hasOld ? &_oldPrims[ot.first + j] : nullptr;
+                const bool   same   = !itemChanged || (np && op && np->ph == op->ph);
+
+                if (!same) {
+                    if (op) eraseOld(*op, k, np, dmg);
+                    if (np) {
+                        emitPrim(*np);
+                        dmg.push_back(primBox(*np));
                     }
-                    bool touches = false;
-                    for (const Rect& r : dmg) touches |= intersects(it.box.x, it.box.y, it.box.w, it.box.h, r.x, r.y, r.w, r.h);
-                    if (!touches) continue;
-                    for (uint16_t k = it.first; k < it.first + it.count; ++k) {
-                        const Prim& p  = _prims[k];
-                        const Rect  pb = primBox(p);
-                        if (p.kind == P_FILL) {
-                            const size_t nd = dmg.size();
-                            for (size_t d = 0; d < nd; ++d) {
-                                if (intersects(pb.x, pb.y, pb.w, pb.h, dmg[d].x, dmg[d].y, dmg[d].w, dmg[d].h))
-                                    emitFillClipped(p, dmg[d]);
-                            }
-                        } else {
-                            bool hit = false;
-                            for (const Rect& r : dmg) hit |= intersects(pb.x, pb.y, pb.w, pb.h, r.x, r.y, r.w, r.h);
-                            if (hit) { emitPrim(p); dmg.push_back(pb); }
-                        }
-                    }
+                    continue;
                 }
-                if (dmg.size() > 64) fullRedraw();   // pathological overlap: just repaint
+                // Unchanged: repaint where something beneath it was redrawn.
+                const Rect pb = primBox(*np);
+                if (np->kind == P_FILL) {
+                    const size_t nd = dmg.size();
+                    for (size_t d = 0; d < nd; ++d)
+                        if (intersects(pb.x, pb.y, pb.w, pb.h, dmg[d].x, dmg[d].y, dmg[d].w, dmg[d].h))
+                            emitFillClipped(*np, dmg[d]);
+                } else {
+                    bool hit = false;
+                    for (const Rect& r : dmg) hit |= intersects(pb.x, pb.y, pb.w, pb.h, r.x, r.y, r.w, r.h);
+                    if (hit) { emitPrim(*np); dmg.push_back(pb); }
+                }
             }
         }
+        if (dmg.size() > 64) fullRedraw();   // pathological overlap: just repaint
     }
 
-    _shown.resize(n);
-    for (size_t i = 0; i < n; ++i) _shown[i] = Shadow{_items[i].hash, _items[i].box};
+    _oldItems = _items;
+    _oldPrims = _prims;
+    for (Prim& p : _oldPrims) p.data = nullptr;   // pixel data isn't ours to keep
     _shownBg = _bg;
     pump();
 }
@@ -609,6 +737,13 @@ void NextionShellDisplayProvider::cmd(const char* c) {
 
 void NextionShellDisplayProvider::pump() {
     if (!_port || _link != L_READY) return;
+    if (_pauseUntil) {
+        if (static_cast<int32_t>(millis() - _pauseUntil) < 0) return;
+        // The panel has drained; acks of commands it dropped will never come, so
+        // restart the in-flight accounting from zero.
+        _pauseUntil = 0;
+        _ackN = 0; _inflight = 0; _ackHead = 0; _ackTail = 0;
+    }
     while (!_txLens.empty()) {
         const uint16_t len = _txLens.front();
         if (_ackN > 0 && _inflight + len > kWindow) break;
@@ -648,6 +783,14 @@ void NextionShellDisplayProvider::onAck(uint8_t code) {
     _ackTimeouts = 0;
     if (code != 0x01) {
         ++_nxErrors;
+        // A dropped command leaves the screen out of step with the diff's idea of
+        // it: repaint everything (rate-limited, so a bad link can't loop on it).
+        // An overflow (0x24) also means acks went missing — pause and resync.
+        if (code == 0x24) _pauseUntil = millis() + 150;
+        if (millis() - _repairAt > 5000 || !_repairAt) {
+            _repairAt = millis();
+            _needFull = true;
+        }
         if (_nxErrors <= 10 || (_nxErrors % 100) == 0) {
             char b[64];
             snprintf(b, sizeof(b), "panel reported error 0x%02X (%lu so far)", code, (unsigned long)_nxErrors);

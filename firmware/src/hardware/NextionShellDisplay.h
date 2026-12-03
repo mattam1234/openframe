@@ -82,19 +82,17 @@ private:
         uint16_t color = 0, bg = 0;
         uint16_t textOff = 0, textLen = 0;
         const void* data = nullptr;   // P_IMAGE: RGB565 pixels · P_BITMAP: 1-bit rows
+        uint32_t ph = 0;              // content hash (as recorded, before text resolution)
     };
     struct Item { uint32_t hash = 0; Rect box; uint16_t first = 0, count = 0; };
-    struct Shadow {
-        uint32_t hash = 0;
-        Rect     box;
-        Shadow() = default;
-        Shadow(uint32_t h, const Rect& r) : hash(h), box(r) {}
-    };
 
     std::vector<Prim>   _prims;
     std::vector<Item>   _items;
     std::string         _text;          // pooled text of this frame's P_TEXT prims
-    std::vector<Shadow> _shown;         // what the panel shows (queued) per item
+    // What the panel shows (queued): the previous frame's items and primitives. Only
+    // boxes, coordinates and hashes of old primitives are used (never their data).
+    std::vector<Item>   _oldItems;
+    std::vector<Prim>   _oldPrims;
     bool                _inItem   = false;
     bool                _needFull = true;
     uint16_t            _bg = 0, _shownBg = 0;
@@ -104,6 +102,11 @@ private:
     void   emitPrim(const Prim& p);
     void   emitFillClipped(const Prim& p, const Rect& clip);
     void   fullRedraw();
+    void   resolveTextBackgrounds();
+    void   eraseOld(const Prim& old, size_t k, const Prim* replacement, std::vector<Rect>& dmg);
+    void   repaintBelow(size_t from, size_t to, std::vector<Rect>& rects);
+    size_t underlay(const Rect& r, size_t k, uint16_t& color) const;
+    bool   opaque(const Prim& p) const;
     void   emitImage(const Prim& p);
 
     // ── Link ─────────────────────────────────────────────────────────────────
@@ -126,11 +129,13 @@ private:
     void   onConnected();
 
     // Outgoing queue + bkcmd=3 flow control.
-    static constexpr uint16_t kWindow     = 700;   // bytes in flight (panel buffer = 1024)
+    // Bytes in flight. The panel buffer is 1024 bytes, but it also holds commands
+    // still executing (a large xstr/fill takes a while) — keep well clear of it.
+    static constexpr uint16_t kWindow     = 480;
     static constexpr uint8_t  kAckRing    = 96;
     static constexpr uint32_t kAckTimeout = 300;   // ms; lost ack → release the window
     // Backlog above which present() defers recording a new frame (the manager re-renders
-    // later and the diff still holds, since _shown tracks what's queued, not what's lit).
+    // later and the diff still holds, since _oldItems tracks what's queued, not what's lit).
     static constexpr size_t   kQueueMax   = 16 * 1024;
     std::string     _txq;               // commands incl. FF FF FF terminators
     size_t          _txqHead = 0;
@@ -141,6 +146,8 @@ private:
     uint16_t        _inflight = 0;
     uint32_t        _ackAt = 0;
     uint32_t        _nxErrors = 0;
+    uint32_t        _pauseUntil = 0;     // after an overflow: let the panel drain, then resync
+    uint32_t        _repairAt   = 0;     // last full redraw triggered by a panel error
     void   cmd(const char* c);
     void   pump();
     void   resetFlow();

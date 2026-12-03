@@ -228,7 +228,8 @@
           <v-text-field
             v-if="selectedWidget.type === 'text'"
             v-model="selectedWidget.text"
-            label="Text" density="compact" variant="outlined" hide-details class="mb-3"
+            label="Text" density="compact" variant="outlined" class="mb-3"
+            hint="{ip} and {ssid} show the device's address and WiFi network"
           />
 
           <!-- Date / time -->
