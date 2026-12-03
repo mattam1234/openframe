@@ -40,6 +40,14 @@ bool writeConfigBackup(const JsonDocument& doc) {
         return false;
     }
 
+    // Pre-check size and free space: on arduino-esp32 2.0.x a failing putString()
+    // crashes inside its own error log (see StorageManager backupJsonToNvs). The
+    // old backup stays in place when the new one doesn't fit.
+    const size_t needEntries = (backup.length() + 1 + 31) / 32 + 1;
+    if (backup.length() > 3999 || prefs.freeEntries() < needEntries) {
+        prefs.end();
+        return false;
+    }
     const size_t written = prefs.putString(CONFIG_BACKUP_KEY, backup);
     prefs.end();
     return written == backup.length();

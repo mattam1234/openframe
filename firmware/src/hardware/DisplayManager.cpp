@@ -2,6 +2,7 @@
 #include "../OpenFrameConfig.h"
 #include "../core/PlatformCompat.h"  // of_i2c_begin — owns the shared I²C bus pins
 #include "../managers/TimeManager.h"  // DateTime widget formatting
+#include "../managers/WiFiManager.h"  // {ip} / {ssid} placeholders in text widgets
 #include "TouchManager.h"             // button widgets publish their touch zones here
 #include "OutputManager.h"            // buzzer "tick" feedback on interactive taps
 #include "NextionShellDisplay.h"      // ESP-drawn Nextion ("nextion_shell")
@@ -2355,7 +2356,14 @@ const DisplayPage* DisplayManager::firstPageForDisplay(const DisplayConfig& conf
 
 String DisplayManager::resolveWidgetText(const DisplayWidget& widget) const {
     if (widget.type == DisplayWidgetType::Text) {
-        return widget.text;
+        // Network placeholders, e.g. "http://{ip}" — so a page can show where to reach
+        // the web UI. {ssid} is the joined network, or the device's own AP name.
+        if (widget.text.indexOf('{') < 0) return widget.text;
+        String t = widget.text;
+        if (t.indexOf("{ip}") >= 0)   t.replace("{ip}", WiFiManager::instance().localIP());
+        if (t.indexOf("{ssid}") >= 0) t.replace("{ssid}", WiFiManager::instance().isApMode()
+                                                              ? WiFi.softAPSSID() : WiFi.SSID());
+        return t;
     }
 
     if (widget.type == DisplayWidgetType::DateTime) {
