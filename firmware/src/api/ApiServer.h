@@ -44,6 +44,9 @@ private:
     void sendHaImport(AsyncWebServerRequest* request) const;
     void sendDisplays(AsyncWebServerRequest* request) const;
     void sendDisplayPages(AsyncWebServerRequest* request) const;
+    void handleDisplayPageDelete(AsyncWebServerRequest* request, const String& pageId);
+    void handleWwwUploadChunk(AsyncWebServerRequest* request, uint8_t* data, size_t len,
+                              size_t index, size_t total);
     void sendImages(AsyncWebServerRequest* request) const;
     void handleImageDelete(AsyncWebServerRequest* request);
     void handleImageUploadChunk(AsyncWebServerRequest* request, uint8_t* data,

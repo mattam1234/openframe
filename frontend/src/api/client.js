@@ -14,6 +14,51 @@ const TOKEN_KEY = 'of_api_token'
 // ConfigManager::SECRET_MASK in the firmware). An empty string clears a secret.
 export const SECRET_MASK = '********'
 
+/**
+ * GET /api/displays/pages may return the page files as stored on the device
+ * ({format: 'stored'}: snake_case fields, defaults omitted) — the device streams
+ * them verbatim to save RAM. Map one to the designer's shape (camelCase).
+ */
+export function fromStoredPage(p) {
+  const has = (o, k) => o[k] !== undefined && o[k] !== null
+  return {
+    id: p.id,
+    title: p.title ?? p.id,
+    displayId: p.display_id ?? '',
+    ...(has(p, 'bg') ? { bg: p.bg } : {}),
+    widgets: (p.widgets || []).map((w) => ({
+      id: w.id ?? '',
+      type: w.type ?? 'text',
+      x: w.x ?? 0,
+      y: w.y ?? 0,
+      textSize: w.text_size ?? 1,
+      text: w.text ?? '',
+      variableId: w.variable ?? '',
+      prefix: w.prefix ?? '',
+      suffix: w.suffix ?? '',
+      decimals: w.decimals ?? 1,
+      maxChars: w.max_chars ?? 0,
+      ...(has(w, 'action') ? { action: w.action } : {}),
+      ...(has(w, 'target') ? { target: w.target } : {}),
+      ...(has(w, 'step') ? { step: w.step } : {}),
+      ...(has(w, 'w') ? { w: w.w } : {}),
+      ...(has(w, 'h') ? { h: w.h } : {}),
+      ...(has(w, 'align') ? { align: w.align } : {}),
+      ...(has(w, 'color') ? { color: w.color } : {}),
+      ...(has(w, 'bg') ? { bg: w.bg } : {}),
+      ...(has(w, 'filled') ? { filled: w.filled } : {}),
+      ...(has(w, 'min') ? { min: w.min } : {}),
+      ...(has(w, 'max') ? { max: w.max } : {}),
+    })),
+  }
+}
+
+/** Pages from a GET /api/displays/pages reply, in the designer's shape. */
+export function pagesFromReply(data) {
+  const pages = data?.pages || []
+  return data?.format === 'stored' ? pages.map(fromStoredPage) : pages
+}
+
 // Focus handler for secret inputs: select the whole value so typing replaces the
 // mask instead of appending to it (which would save "********abc" as the secret).
 export function selectSecretOnFocus(event) {

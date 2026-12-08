@@ -5,6 +5,8 @@
 
 #if defined(ESP32)
 #include <Preferences.h>
+#include <memory>
+#include <new>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #endif
@@ -157,17 +159,20 @@ bool backupJsonToNvs(const String& path, const JsonDocument& doc) {
     String body;
     serializeJson(doc, body);
 
-    // An NVS string holds at most 4000 bytes (incl. the terminator) and needs one
-    // 32-byte entry per 32 bytes. Check both up front: on arduino-esp32 2.0.x a
-    // failing putString() logs through nvs_error(), which returns a wild pointer
-    // for ESP_ERR_NVS_VALUE_TOO_LONG / NOT_ENOUGH_SPACE and crashes the device
-    // (LoadProhibited in strlen). Too big to back up → drop any stale copy instead,
-    // so a later restore can't bring back an outdated version of the file.
+    // Up to 3999 bytes the backup is an NVS string; larger files go in a blob, which
+    // NVS splits across pages. Check the free space up front: on arduino-esp32 2.0.x
+    // a failing put*() logs through nvs_error(), which returns a wild pointer for
+    // ESP_ERR_NVS_VALUE_TOO_LONG / NOT_ENOUGH_SPACE and crashes the device
+    // (LoadProhibited in strlen). No room → drop any stale copy instead, so a later
+    // restore can't bring back an outdated version of the file.
     constexpr size_t kNvsMaxString = 3999;
-    if (body.length() > kNvsMaxString) {
+    constexpr size_t kNvsMaxBlob   = 32 * 1024;
+    const size_t len = body.length();
+    if (len > kNvsMaxBlob) {
         purgeJsonBackupFromNvs(path);
         return false;
     }
+    const bool asBlob = len > kNvsMaxString;
 
     Preferences prefs;
     if (!prefs.begin(STORAGE_BACKUP_NS, false)) {
@@ -175,13 +180,20 @@ bool backupJsonToNvs(const String& path, const JsonDocument& doc) {
     }
 
     const String key = backupKeyForPath(path);
-    const size_t needEntries = (body.length() + 1 + 31) / 32 + 2;   // data + header + index slack
+    // Data entries + one header per ~4000-byte chunk + blob index + index-string slack.
+    // The old value is only erased after the new one is written, so count it all.
+    const size_t needEntries = (len + 1 + 31) / 32 + len / 4000 + 4;
     if (prefs.freeEntries() < needEntries) {
         prefs.end();
         purgeJsonBackupFromNvs(path);
         return false;
     }
-    const bool ok = prefs.putString(key.c_str(), body) == body.length();
+    // Switching between string and blob: drop the old entry so only one type exists.
+    if (prefs.isKey(key.c_str()) && prefs.getType(key.c_str()) != (asBlob ? PT_BLOB : PT_STR)) {
+        prefs.remove(key.c_str());
+    }
+    const bool ok = asBlob ? prefs.putBytes(key.c_str(), body.c_str(), len) == len
+                           : prefs.putString(key.c_str(), body) == len;
     const bool indexed = ok && updateBackupIndex(prefs, path);
     prefs.end();
     return ok && indexed;
@@ -259,7 +271,18 @@ bool restoreJsonBackupsFromNvs() {
         // that would resurrect data the user just changed or deleted.
         if (LittleFS.exists(path)) continue;
 
-        const String body = prefs.getString(backupKeyForPath(path).c_str(), "");
+        const String key = backupKeyForPath(path);
+        if (!prefs.isKey(key.c_str())) continue;
+        String body;
+        if (prefs.getType(key.c_str()) == PT_BLOB) {
+            const size_t len = prefs.getBytesLength(key.c_str());
+            std::unique_ptr<char[]> buf(new (std::nothrow) char[len + 1]);
+            if (!buf || prefs.getBytes(key.c_str(), buf.get(), len) != len) continue;
+            buf[len] = '\0';
+            body = buf.get();
+        } else {
+            body = prefs.getString(key.c_str(), "");
+        }
         if (body.isEmpty()) continue;
 
         JsonDocument validation;
@@ -450,6 +473,12 @@ bool StorageManager::readJson(const String& path, JsonDocument& doc) {
 }
 
 bool StorageManager::writeJson(const String& path, const JsonDocument& doc) {
+    // A document that ran out of memory while being built is silently missing
+    // members: writing it would replace a good file with a truncated one.
+    if (doc.overflowed()) {
+        LOG_E(TAG, "Not writing " + path + ": document incomplete (out of memory)");
+        return false;
+    }
     StorageLock lock;
 
     // Atomic write: stream into a sibling temp file, fsync, then rename over the

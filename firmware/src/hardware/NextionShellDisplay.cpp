@@ -19,6 +19,23 @@ constexpr uint32_t kTouchStuckMs     = 30000;    // no release seen → assume o
 // UART). Flat-colour icons need few runs; for photographic content the colour
 // tolerance is raised until the image fits this many runs (~22 bytes each).
 constexpr size_t   kImageMaxRuns     = 1200;
+constexpr size_t   kImageMinRuns     = 200;
+
+size_t imageRunBudget(int16_t w, int16_t h) {
+    const size_t b = static_cast<size_t>(w) * h / 4;   // ~1 run per 4 pixels
+    return b < kImageMinRuns ? kImageMinRuns : (b > kImageMaxRuns ? kImageMaxRuns : b);
+}
+
+uint16_t imgPixel(const uint8_t* d, bool mono, int16_t W, int16_t x, int16_t y, uint16_t color, bool& on) {
+    if (mono) {
+        const size_t stride = static_cast<size_t>((W + 7) / 8);
+        on = (d[y * stride + x / 8] >> (7 - (x & 7))) & 1;
+        return color;
+    }
+    on = true;
+    const size_t i = (static_cast<size_t>(y) * W + x) * 2;
+    return static_cast<uint16_t>(d[i] | (d[i + 1] << 8));
+}
 
 inline bool closeColor(uint16_t a, uint16_t b, uint8_t tol) {
     if (a == b) return true;
@@ -382,69 +399,77 @@ void NextionShellDisplayProvider::emitPrim(const Prim& p) {
 // areas become a few tall rectangles. 1-bit images emit only their set bits.
 void NextionShellDisplayProvider::emitImage(const Prim& p) {
     const int16_t W = p.c, H = p.d;
-    const uint16_t* px   = static_cast<const uint16_t*>(p.data);
-    const uint8_t*  bits = static_cast<const uint8_t*>(p.data);
     const bool mono = p.kind == P_BITMAP;
-    const size_t stride = static_cast<size_t>((W + 7) / 8);
-    auto pixel = [&](int16_t x, int16_t y, bool& on) -> uint16_t {
-        if (mono) {
-            on = (bits[y * stride + x / 8] >> (7 - (x & 7))) & 1;
-            return p.color;
-        }
-        on = true;
-        return px[static_cast<size_t>(y) * W + x];
-    };
+    const uint8_t* d = static_cast<const uint8_t*>(p.data);
 
     // Pick the smallest colour tolerance that keeps the run count within budget.
     uint8_t tol = 0;
     if (!mono) {
+        const size_t budget = imageRunBudget(W, H);
         for (;;) {
             size_t runs = 0;
-            for (int16_t y = 0; y < H && runs <= kImageMaxRuns; ++y) {
-                uint16_t start = px[static_cast<size_t>(y) * W];
+            bool on;
+            for (int16_t y = 0; y < H && runs <= budget; ++y) {
+                uint16_t start = imgPixel(d, false, W, 0, y, 0, on);
                 ++runs;
                 for (int16_t x = 1; x < W; ++x) {
-                    const uint16_t c = px[static_cast<size_t>(y) * W + x];
+                    const uint16_t c = imgPixel(d, false, W, x, y, 0, on);
                     if (!closeColor(c, start, tol)) { start = c; ++runs; }
                 }
             }
-            if (runs <= kImageMaxRuns || tol >= 16) break;
+            if (runs <= budget || tol >= 16) break;
             tol = tol ? static_cast<uint8_t>(tol * 2) : 1;
         }
     }
 
-    struct Run { int16_t x, len, y0, h; uint16_t c; };
-    std::vector<Run> open, row;
+    ImageJob j;
+    j.data = d;
+    j.x = p.a; j.y = p.b; j.w = W; j.h = H;
+    j.color = p.color; j.mono = mono; j.tol = tol;
+    _imgJobs.push_back(std::move(j));
+    _txLens.push_back(0);   // marker: the job's commands go here
+}
+
+// Convert one source row of an image job. Runs identical to one directly above
+// extend it downwards, so flat areas become a few tall rectangles; runs that end
+// are emitted as fill commands into the job's own buffer.
+bool NextionShellDisplayProvider::advanceImageJob(ImageJob& j) {
     auto flush = [&](const Run& r) {
-        Prim f{};
-        f.kind = P_FILL;
-        f.a = static_cast<int16_t>(p.a + r.x); f.b = static_cast<int16_t>(p.b + r.y0);
-        f.c = r.len; f.d = r.h; f.color = r.c;
-        emitFillClipped(f, Rect{0, 0, static_cast<int16_t>(_cfg.width), static_cast<int16_t>(_cfg.height)});
+        int16_t x0 = static_cast<int16_t>(j.x + r.x), y0 = static_cast<int16_t>(j.y + r.y0);
+        int16_t x1 = static_cast<int16_t>(x0 + r.len), y1 = static_cast<int16_t>(y0 + r.h);
+        x0 = max<int16_t>(x0, 0); y0 = max<int16_t>(y0, 0);
+        x1 = min<int16_t>(x1, _cfg.width); y1 = min<int16_t>(y1, _cfg.height);
+        if (x1 <= x0 || y1 <= y0) return;
+        char b[48];
+        const int n = snprintf(b, sizeof(b), "fill %d,%d,%d,%d,%u", x0, y0, x1 - x0, y1 - y0, r.c);
+        j.out.append(b, n);
+        j.out.append("\xFF\xFF\xFF", 3);
+        j.outLens.push_back(static_cast<uint16_t>(n + 3));
     };
-    for (int16_t y = 0; y < H; ++y) {
-        row.clear();
-        int16_t x = 0;
-        while (x < W) {
-            bool on;
-            const uint16_t c = pixel(x, y, on);
-            int16_t e = static_cast<int16_t>(x + 1);
-            bool on2;
-            while (e < W) {
-                const uint16_t c2 = pixel(e, y, on2);
-                if (on2 != on || (on && !closeColor(c2, c, tol))) break;
-                ++e;
-            }
-            if (on) row.push_back(Run{x, static_cast<int16_t>(e - x), y, 1, c});
-            x = e;
+    if (j.row >= j.h) {
+        for (const Run& o : j.open) flush(o);
+        j.open.clear();
+        return false;
+    }
+    const uint8_t* d = j.data;
+    const int16_t y = j.row++;
+    std::vector<Run> next;
+    int16_t x = 0;
+    while (x < j.w) {
+        bool on;
+        const uint16_t c = imgPixel(d, j.mono, j.w, x, y, j.color, on);
+        int16_t e = static_cast<int16_t>(x + 1);
+        bool on2;
+        while (e < j.w) {
+            const uint16_t c2 = imgPixel(d, j.mono, j.w, e, y, j.color, on2);
+            if (on2 != on || (on && !closeColor(c2, c, j.tol))) break;
+            ++e;
         }
-        // Extend runs continuing from the row above; flush the ones that ended.
-        std::vector<Run> next;
-        next.reserve(row.size());
-        for (const Run& r : row) {
+        if (on) {
+            const Run r{x, static_cast<int16_t>(e - x), y, 1, c};
             bool merged = false;
-            for (Run& o : open) {
-                if (o.h > 0 && o.x == r.x && o.len == r.len && closeColor(o.c, r.c, tol)) {
+            for (Run& o : j.open) {
+                if (o.h > 0 && o.x == r.x && o.len == r.len && closeColor(o.c, r.c, j.tol)) {
                     next.push_back(Run{o.x, o.len, o.y0, static_cast<int16_t>(o.h + 1), o.c});
                     o.h = 0;   // consumed
                     merged = true;
@@ -453,10 +478,21 @@ void NextionShellDisplayProvider::emitImage(const Prim& p) {
             }
             if (!merged) next.push_back(r);
         }
-        for (const Run& o : open) if (o.h > 0) flush(o);
-        open.swap(next);
+        x = e;
     }
-    for (const Run& o : open) flush(o);
+    for (const Run& o : j.open) if (o.h > 0) flush(o);
+    j.open.swap(next);
+    return true;
+}
+
+void NextionShellDisplayProvider::releaseImages() {
+    if (_imgJobs.empty()) return;
+    // Unsent image commands would read freed pixels: drop them, repaint later.
+    std::deque<uint16_t> lens;
+    for (uint16_t l : _txLens) if (l) lens.push_back(l);
+    _txLens.swap(lens);
+    _imgJobs.clear();
+    _needFull = true;
 }
 
 void NextionShellDisplayProvider::fullRedraw() {
@@ -610,7 +646,7 @@ void NextionShellDisplayProvider::present() {
     // The link is still busy with earlier frames: skip this one. _oldItems describes
     // what is queued, so the next render's diff is still exact — nothing is lost, and
     // the queue can't grow past roughly one frame's worth of commands.
-    if (_txq.size() - _txqHead > kQueueMax) {
+    if (_txq.size() - _txqHead > kQueueMax || !_imgJobs.empty()) {
         pump();
         return;
     }
@@ -716,7 +752,7 @@ void NextionShellDisplayProvider::probeStep() {
 void NextionShellDisplayProvider::onConnected() {
     _link = L_READY;
     resetFlow();
-    _txq.clear(); _txqHead = 0; _txLens.clear();
+    clearQueue();
     raw("bkcmd=3");    // ack every command → flow control
     cmd("sendxy=1");   // touch as coordinates (0x67)
     cmd("thup=1");     // a touch wakes the panel from sleep
@@ -746,17 +782,28 @@ void NextionShellDisplayProvider::pump() {
     }
     while (!_txLens.empty()) {
         const uint16_t len = _txLens.front();
-        if (_ackN > 0 && _inflight + len > kWindow) break;
-        if (_ackN >= kAckRing) break;
-        if (static_cast<size_t>(_port->availableForWrite()) < len) break;
-        _port->write(reinterpret_cast<const uint8_t*>(_txq.data() + _txqHead), len);
+        if (len == 0) {   // image job: convert rows as the link drains
+            ImageJob& j = _imgJobs.front();
+            bool blocked = false;
+            for (;;) {
+                while (!j.outLens.empty()) {
+                    const uint16_t l = j.outLens.front();
+                    if (!sendQueued(j.out.data() + j.outHead, l)) { blocked = true; break; }
+                    j.outHead += l;
+                    j.outLens.pop_front();
+                }
+                if (blocked) break;
+                j.out.clear(); j.outHead = 0;
+                if (!advanceImageJob(j) && j.outLens.empty()) break;
+            }
+            if (blocked) break;
+            _imgJobs.pop_front();
+            _txLens.pop_front();
+            continue;
+        }
+        if (!sendQueued(_txq.data() + _txqHead, len)) break;
         _txqHead += len;
         _txLens.pop_front();
-        if (_ackN == 0) _ackAt = millis();
-        _ackLen[_ackHead] = len;
-        _ackHead = static_cast<uint8_t>((_ackHead + 1) % kAckRing);
-        ++_ackN;
-        _inflight += len;
     }
     if (_txLens.empty()) {
         _txq.clear();
@@ -765,6 +812,24 @@ void NextionShellDisplayProvider::pump() {
         _txq.erase(0, _txqHead);
         _txqHead = 0;
     }
+}
+
+bool NextionShellDisplayProvider::sendQueued(const char* data, uint16_t len) {
+    if (_ackN > 0 && _inflight + len > kWindow) return false;
+    if (_ackN >= kAckRing) return false;
+    if (static_cast<size_t>(_port->availableForWrite()) < len) return false;
+    _port->write(reinterpret_cast<const uint8_t*>(data), len);
+    if (_ackN == 0) _ackAt = millis();
+    _ackLen[_ackHead] = len;
+    _ackHead = static_cast<uint8_t>((_ackHead + 1) % kAckRing);
+    ++_ackN;
+    _inflight += len;
+    return true;
+}
+
+void NextionShellDisplayProvider::clearQueue() {
+    _txq.clear(); _txqHead = 0; _txLens.clear();
+    _imgJobs.clear();
 }
 
 void NextionShellDisplayProvider::resetFlow() {
@@ -878,7 +943,7 @@ void NextionShellDisplayProvider::poll() {
     if (_updRequested && _link == L_READY) {
         _updRequested = false;
         _link = L_UPDATE;
-        _txq.clear(); _txqHead = 0; _txLens.clear();
+        clearQueue();
         resetFlow();
         _updSent = 0;
         _upd = U_CONNECT;

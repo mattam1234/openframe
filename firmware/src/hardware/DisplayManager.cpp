@@ -1721,6 +1721,13 @@ bool DisplayManager::setActivePage(const String& displayId, const String& pageId
     const auto* page = findPageForDisplay(display.config, pageId);
     if (!page) return false;
 
+    if (display.currentPageId != page->id) {
+    #if defined(OF_PLATFORM_ESP32)
+        // Without PSRAM the decoded images of the page being left would otherwise
+        // stay in the heap for good; they're cheap to re-read when it comes back.
+        if (!psramFound()) clearImageCache();
+    #endif
+    }
     display.currentPageId = page->id;
     display.dirty = true;
     // Explicit navigation defers the next auto-rotation by a full interval, so
@@ -1991,7 +1998,13 @@ bool DisplayManager::loadPages() {
         return candidate;
     };
 
-    for (const auto& entry : StorageManager::instance().listDir(OF_DISPLAY_PAGES_PATH)) {
+    // Sized up front and moved, not copied: on boards without PSRAM, growing these
+    // vectors by doubling (and deep-copying every page's strings) briefly needed
+    // twice the pages' memory and could abort the reload.
+    const auto pageFiles = StorageManager::instance().listDir(OF_DISPLAY_PAGES_PATH);
+    _pages.reserve(_pages.size() + pageFiles.size());
+    for (const auto& entry : pageFiles) {
+        if (!entry.endsWith(".json")) continue;   // e.g. a write's temp file
         String path = entry;
         if (!path.startsWith("/")) {
             path = String(OF_DISPLAY_PAGES_PATH) + "/" + path;
@@ -2011,6 +2024,7 @@ bool DisplayManager::loadPages() {
         if (!doc["bg"].isNull()) { page.bgColor = readColor(doc["bg"], 0x0000); page.hasBg = true; }
 
         if (doc["widgets"].is<JsonArray>()) {
+            page.widgets.reserve(doc["widgets"].as<JsonArrayConst>().size());
             for (JsonObjectConst item : doc["widgets"].as<JsonArrayConst>()) {
                 DisplayWidget widget;
                 widget.type       = widgetTypeFromString(item["type"] | String("text"));
@@ -2035,11 +2049,11 @@ bool DisplayManager::loadPages() {
                 widget.filled     = item["filled"] | false;
                 widget.minVal     = item["min"] | 0.0f;
                 widget.maxVal     = item["max"] | 100.0f;
-                page.widgets.push_back(widget);
+                page.widgets.push_back(std::move(widget));
             }
         }
 
-        _pages.push_back(page);
+        _pages.push_back(std::move(page));
     }
 
     return true;
@@ -2712,6 +2726,7 @@ const DisplayManager::CachedImage* DisplayManager::loadImage(const String& name)
 }
 
 void DisplayManager::clearImageCache() {
+    for (auto& d : _displays) if (d.provider) d.provider->releaseImages();
     for (auto& kv : _imageCache) {
         if (kv.second.data) free(kv.second.data);
     }
@@ -2722,6 +2737,7 @@ void DisplayManager::evictImage(const String& name) {
     of_lock_guard<of_recursive_mutex> lk(_mtx);
     auto it = _imageCache.find(name);
     if (it == _imageCache.end()) return;
+    for (auto& d : _displays) if (d.provider) d.provider->releaseImages();
     if (it->second.data) free(it->second.data);
     _imageCache.erase(it);
     for (auto& d : _displays) d.dirty = true;  // force a redraw with the new file
