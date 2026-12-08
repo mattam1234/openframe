@@ -60,6 +60,11 @@
             :disabled="savingOrder || !canMovePage(1)" aria-label="Move page later in rotation"
             @click.stop="movePage(1)"
           />
+          <v-btn
+            icon="mdi-delete-outline" size="x-small" density="compact" variant="text"
+            :disabled="savingOrder || deleting" aria-label="Delete page" title="Delete page"
+            @click.stop="confirmDelete = true"
+          />
         </template>
       </v-chip>
     </div>
@@ -485,6 +490,21 @@
       </v-btn>
     </div>
 
+    <v-dialog v-model="confirmDelete" max-width="420">
+      <v-card v-if="selectedPage">
+        <v-card-title>Delete page?</v-card-title>
+        <v-card-text>
+          “{{ selectedPage.title || selectedPage.id }}” is removed from the device and from the
+          display's page rotation. Buttons that navigate to it will do nothing. This can't be undone.
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="confirmDelete = false">Cancel</v-btn>
+          <v-btn color="error" variant="flat" :loading="deleting" @click="deletePage">Delete</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
     <v-snackbar v-model="snackbar" color="success" :timeout="3000">
       {{ snackbarText }}
     </v-snackbar>
@@ -493,7 +513,7 @@
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import api from '../api/client'
+import api, { pagesFromReply } from '../api/client'
 import {
   GFX_CHAR_W, GFX_CHAR_H, fitScale, pointerToDevicePx, clampWidgetPos,
   clampWidgetSize, moveItem, variableGroupOf, sortPages,
@@ -1300,6 +1320,38 @@ function openNewPage() {
   selectPage(page)
 }
 
+const confirmDelete = ref(false)
+const deleting = ref(false)
+
+async function deletePage() {
+  const page = selectedPage.value
+  if (!page) return
+  deleting.value = true
+  statusMessage.value = null
+  try {
+    // 404 = the page was never saved and only exists in this editor.
+    try {
+      await api.delete('/api/displays/pages/' + encodeURIComponent(page.id))
+    } catch (err) {
+      if (!String(err.message).includes('404')) throw err
+    }
+    pages.value = pages.value.filter((p) => p !== page && p.id !== page.id)
+    const dispData = await api.get('/api/displays').catch(() => null)
+    if (dispData?.displays) displayList.value = dispData.displays
+    selectedWidgetIdx.value = null
+    const next = orderedPages.value[0]
+    if (next) selectPage(next)
+    else selectedPage.value = null
+    snackbarText.value = `Deleted “${page.title || page.id}”.`
+    snackbar.value = true
+    confirmDelete.value = false
+  } catch (err) {
+    statusMessage.value = { type: 'error', text: err.message || 'Delete failed' }
+  } finally {
+    deleting.value = false
+  }
+}
+
 function removeWidget(idx) {
   selectedPage.value.widgets.splice(idx, 1)
   selectedWidgetIdx.value = null
@@ -1357,7 +1409,7 @@ async function refresh() {
       ? varData.variables
       : Object.values(varData.variables || {})
     variableIds.value = varList.map((v) => v.id).filter(Boolean)
-    pages.value = (pageData.pages || []).map((p) => ({
+    pages.value = pagesFromReply(pageData).map((p) => ({
       ...p,
       widgets: (p.widgets || []).map(normalizeWidget),
     }))

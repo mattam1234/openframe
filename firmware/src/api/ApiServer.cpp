@@ -1,4 +1,8 @@
 #include "ApiServer.h"
+#include <memory>
+#if defined(ESP32)
+#include <esp_heap_caps.h>
+#endif
 
 #include <ArduinoJson.h>
 #include <LittleFS.h>
@@ -113,6 +117,17 @@ bool isSafeFsPath(const String& path) {
 // by the OTA/filesystem image; the active config has its own dedicated endpoint.
 bool isProtectedFsPath(const String& path) {
     return path == "/www" || path.startsWith("/www/");
+}
+
+// A file below /www for the web-UI asset API: printable, no "..", no "//".
+bool isWwwAssetPath(const String& path) {
+    if (!path.startsWith("/www/") || path.length() > 96) return false;
+    if (path.indexOf("..") >= 0 || path.indexOf("//") >= 0 || path.endsWith("/")) return false;
+    for (size_t i = 0; i < path.length(); ++i) {
+        const char c = path[i];
+        if (!(isalnum(static_cast<unsigned char>(c)) || c == '/' || c == '.' || c == '_' || c == '-')) return false;
+    }
+    return true;
 }
 
 String formatUptime(uint32_t uptimeMs) {
@@ -519,6 +534,11 @@ void ApiServer::registerRoutes(AsyncWebServer& server) {
     });
 
     // Sub-route before parent (see note above).
+    server.on("/api/displays/pages/*", HTTP_DELETE, [](AsyncWebServerRequest* request) {
+        if (!ApiServer::instance().requireAuth(request)) return;
+        const String url = request->url();
+        ApiServer::instance().handleDisplayPageDelete(request, url.substring(url.lastIndexOf('/') + 1));
+    });
     server.on("/api/displays/pages", HTTP_GET, [](AsyncWebServerRequest* request) {
         ApiServer::instance().sendDisplayPages(request);
     });
@@ -778,6 +798,25 @@ void ApiServer::registerRoutes(AsyncWebServer& server) {
         [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
             ApiServer::instance().handleImageUploadChunk(request, data, len, index, total);
         });
+
+    // ── Web UI files (/www) ───────────────────────────────────────────────────
+    // Replace single web-UI assets without reflashing the filesystem image, which
+    // would also wipe config, pages and images. POST streams one file
+    // (?path=/www/...), DELETE removes one (stale hashed assets).
+    server.on("/api/www", HTTP_POST,
+        [](AsyncWebServerRequest*) {},
+        nullptr,
+        [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
+            ApiServer::instance().handleWwwUploadChunk(request, data, len, index, total);
+        });
+    server.on("/api/www", HTTP_DELETE, [](AsyncWebServerRequest* request) {
+        if (!ApiServer::instance().requireAuth(request)) return;
+        const String path = request->hasParam("path") ? request->getParam("path")->value() : String("");
+        if (!isWwwAssetPath(path)) { ApiServer::instance().sendError(request, 400, "Invalid path"); return; }
+        if (!LittleFS.exists(path)) { ApiServer::instance().sendError(request, 404, "Not found"); return; }
+        LittleFS.remove(path);
+        request->send(200, "application/json", "{\"ok\":true}");
+    });
 
     // ── Display panel update (Nextion shell .tft) ─────────────────────────────
     // POST streams the raw .tft to LittleFS (OF_PANEL_UPDATE_PATH) — never buffered
@@ -1480,9 +1519,69 @@ void ApiServer::onLogEntry(const LogEntry& entry) {
     broadcastFrame("log", doc);
 }
 
+namespace {
+// Print sink that keeps only bytes [start, start+cap) of what is written to it, so
+// a document can be serialized one response chunk at a time.
+class WindowPrint : public Print {
+public:
+    WindowPrint(uint8_t* buf, size_t start, size_t cap) : _buf(buf), _start(start), _cap(cap) {}
+    size_t write(uint8_t c) override {
+        if (_pos >= _start && _pos < _start + _cap) _buf[_n++] = c;
+        ++_pos;
+        return 1;
+    }
+    size_t write(const uint8_t* data, size_t len) override {
+        for (size_t i = 0; i < len; ++i) write(data[i]);
+        return len;
+    }
+    size_t count() const { return _n; }
+private:
+    uint8_t* _buf;
+    size_t _start, _cap, _pos = 0, _n = 0;
+};
+}  // namespace
+
 void ApiServer::sendJson(AsyncWebServerRequest* request, const JsonDocument& doc, int status) const {
     if (!request) return;
-    request->send(status, "application/json", toJsonString(doc));
+    const size_t total = measureJson(doc);
+    // Small replies, or when the heap has one block for the whole text: as before.
+#if defined(ESP32)
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+#else
+    const size_t largest = ESP.getMaxFreeBlockSize();
+#endif
+    if (total < 4096 || largest > total * 2 + 8192) {
+        String body;
+        if (body.reserve(total + 1)) {
+            serializeJson(doc, body);
+            request->send(status, "application/json", body);
+            return;
+        }
+    }
+    // Otherwise stream it: re-serialize into each chunk's window. No contiguous
+    // block the size of the reply is needed (a failed String reserve used to send
+    // an empty reply, e.g. /api/variables on a fragmented classic-ESP32 heap).
+    // The copy needs about the document's own memory again; only try it when the
+    // heap clearly has that, else an allocation further on aborts the device.
+    std::shared_ptr<JsonDocument> copy;
+    if (largest > doc.memoryUsage() * 2 + 8192) {
+        copy = std::make_shared<JsonDocument>();
+        copy->set(doc);
+        if (copy->overflowed()) copy.reset();
+    }
+    if (!copy) {
+        request->send(503, "application/json", "{\"error\":\"Out of memory, try again\"}");
+        return;
+    }
+    AsyncWebServerResponse* resp = request->beginChunkedResponse("application/json",
+        [copy, total](uint8_t* buf, size_t maxLen, size_t index) -> size_t {
+            if (index >= total) return 0;
+            WindowPrint w(buf, index, maxLen);
+            serializeJson(*copy, w);
+            return w.count();
+        });
+    resp->setCode(status);
+    request->send(resp);
 }
 
 // Constant-time string compare. Length differs → short-circuit (length isn't
@@ -1986,66 +2085,71 @@ void ApiServer::sendDisplays(AsyncWebServerRequest* request) const {
     sendJson(request, doc);
 }
 
+// The stored page files, streamed verbatim: {"format":"stored","pages":[<file>,…]}.
+// Nothing is parsed or converted on the device — the web UI maps the stored
+// snake_case fields to its own (api/client.js fromStoredPage). Converting here
+// needed a parsed page plus its re-serialized text in RAM at once, which a
+// classic ESP32 without PSRAM often didn't have: pages went missing or the reply
+// broke off.
 void ApiServer::sendDisplayPages(AsyncWebServerRequest* request) const {
-    JsonDocument doc;
-    auto arr = doc["pages"].to<JsonArray>();
-
-    const auto files = StorageManager::instance().listDir(OF_DISPLAY_PAGES_PATH);
-    for (const auto& entry : files) {
-        String path = entry;
-        if (!path.startsWith("/")) {
-            path = String(OF_DISPLAY_PAGES_PATH) + "/" + path;
-        }
-
-        JsonDocument pageDoc;
-        if (!StorageManager::instance().readJson(path, pageDoc)) continue;
-
-        auto page = arr.add<JsonObject>();
-        String id = pageDoc["id"] | String("");
-        if (!id.length()) {
-            int slash = path.lastIndexOf('/');
-            String name = slash >= 0 ? path.substring(slash + 1) : path;
-            if (name.endsWith(".json")) name.remove(name.length() - 5);
-            id = name;
-        }
-        page["id"] = id;
-        page["title"] = pageDoc["title"] | id;
-        page["displayId"] = pageDoc["display_id"] | String("");
-        if (!pageDoc["bg"].isNull()) page["bg"] = pageDoc["bg"];
-
-        auto widgets = page["widgets"].to<JsonArray>();
-        if (pageDoc["widgets"].is<JsonArrayConst>()) {
-            for (JsonObjectConst item : pageDoc["widgets"].as<JsonArrayConst>()) {
-                auto out = widgets.add<JsonObject>();
-                out["id"] = item["id"] | String("");
-                out["type"] = item["type"] | String("text");
-                out["x"] = item["x"] | 0;
-                out["y"] = item["y"] | 0;
-                out["textSize"] = item["text_size"] | 1;
-                out["text"] = item["text"] | String("");
-                out["variableId"] = item["variable"] | String("");
-                out["prefix"] = item["prefix"] | String("");
-                out["suffix"] = item["suffix"] | String("");
-                out["decimals"] = item["decimals"] | 1;
-                out["maxChars"] = item["max_chars"] | 0;
-                if (!item["action"].isNull()) out["action"] = item["action"] | String("");
-                if (!item["target"].isNull()) out["target"] = item["target"] | String("");
-                if (!item["step"].isNull())   out["step"]   = item["step"].as<float>();
-                // Rich-widget geometry/style (camelCase back to the designer).
-                if (!item["w"].isNull())      out["w"]      = item["w"].as<int>();
-                if (!item["h"].isNull())      out["h"]      = item["h"].as<int>();
-                if (!item["align"].isNull())  out["align"]  = item["align"].as<int>();
-                if (!item["color"].isNull())  out["color"]  = item["color"];
-                if (!item["bg"].isNull())     out["bg"]     = item["bg"];
-                if (!item["filled"].isNull()) out["filled"] = item["filled"].as<bool>();
-                if (!item["min"].isNull())    out["min"]    = item["min"].as<float>();
-                if (!item["max"].isNull())    out["max"]    = item["max"].as<float>();
-            }
-        }
+    struct State {
+        std::vector<String> paths;
+        size_t idx = 0, count = 0, off = 0;
+        String cur;          // small literal pieces (header, separators, footer)
+        File f;              // page file being streamed
+        uint8_t stage = 0;   // 0 header · 1 pages · 2 footer · 3 done
+    };
+    auto st = std::make_shared<State>();
+    for (const auto& entry : StorageManager::instance().listDir(OF_DISPLAY_PAGES_PATH)) {
+        if (!entry.endsWith(".json")) continue;   // e.g. a write's temp file
+        st->paths.push_back(entry.startsWith("/") ? entry : String(OF_DISPLAY_PAGES_PATH) + "/" + entry);
     }
 
-    doc["count"] = arr.size();
-    sendJson(request, doc);
+    AsyncWebServerResponse* resp = request->beginChunkedResponse("application/json",
+        [st](uint8_t* buf, size_t maxLen, size_t) -> size_t {
+            size_t n = 0;
+            while (n < maxLen) {
+                if (st->off < st->cur.length()) {
+                    const size_t k = min(maxLen - n, st->cur.length() - st->off);
+                    memcpy(buf + n, st->cur.c_str() + st->off, k);
+                    n += k;
+                    st->off += k;
+                    continue;
+                }
+                st->cur = "";
+                st->off = 0;
+                if (st->stage == 0) {
+                    st->cur = "{\"format\":\"stored\",\"pages\":[";
+                    st->stage = 1;
+                } else if (st->stage == 1) {
+                    if (st->f) {
+                        const int r = st->f.read(buf + n, maxLen - n);
+                        if (r > 0) { n += static_cast<size_t>(r); continue; }
+                        st->f.close();
+                        st->idx++;
+                        continue;
+                    }
+                    if (st->idx >= st->paths.size()) { st->stage = 2; continue; }
+                    // Files are replaced by an atomic rename, so an open handle always
+                    // reads one complete version. Skip anything that isn't an object.
+                    File f = LittleFS.open(st->paths[st->idx], "r");
+                    if (!f || f.size() < 2 || f.peek() != '{') {
+                        if (f) f.close();
+                        st->idx++;
+                        continue;
+                    }
+                    st->f = f;
+                    if (st->count++) st->cur = ",";
+                } else if (st->stage == 2) {
+                    st->cur = "],\"count\":" + String(st->count) + "}";
+                    st->stage = 3;
+                } else {
+                    break;
+                }
+            }
+            return n;
+        });
+    request->send(resp);
 }
 
 // Keep image file names to a safe basename: alnum + . _ - only, no path separators,
@@ -2129,6 +2233,49 @@ void ApiServer::handleImageUploadChunk(AsyncWebServerRequest* request, uint8_t* 
     (void)data; (void)len;
     if (index + len >= total) sendError(request, 501, "Images not supported on this board");
 #endif
+}
+
+void ApiServer::handleWwwUploadChunk(AsyncWebServerRequest* request, uint8_t* data,
+                                     size_t len, size_t index, size_t total) {
+    struct Upload { File f; String path; };
+    if (index == 0) {
+        if (!requireAuth(request)) return;
+        const String path = request->hasParam("path") ? request->getParam("path")->value() : String("");
+        if (!isWwwAssetPath(path)) { sendError(request, 400, "Invalid path"); return; }
+        const size_t freeBytes = LittleFS.totalBytes() - LittleFS.usedBytes();
+        if (total + 16 * 1024 > freeBytes) { sendError(request, 507, "Not enough filesystem space"); return; }
+        StorageManager::instance().mkdirs(path.substring(0, path.lastIndexOf('/')));
+        auto* up = new Upload{LittleFS.open(path + ".tmp", "w"), path};
+        if (!up->f) { delete up; sendError(request, 500, "Could not open file for writing"); return; }
+        request->_tempObject = up;
+        request->onDisconnect([request]() {
+            auto* u = static_cast<Upload*>(request->_tempObject);
+            if (u) { u->f.close(); LittleFS.remove(u->path + ".tmp"); delete u; request->_tempObject = nullptr; }
+        });
+    }
+    auto* up = static_cast<Upload*>(request->_tempObject);
+    if (!up) return;
+    if (len && up->f.write(data, len) != len) {
+        up->f.close();
+        LittleFS.remove(up->path + ".tmp");
+        delete up;
+        request->_tempObject = nullptr;
+        sendError(request, 500, "Write failed");
+        return;
+    }
+    if (index + len == total) {
+        up->f.close();
+        LittleFS.remove(up->path);
+        const bool ok = LittleFS.rename(up->path + ".tmp", up->path);
+        const String path = up->path;
+        delete up;
+        request->_tempObject = nullptr;
+        if (!ok) { sendError(request, 500, "Could not replace " + path); return; }
+        JsonDocument res;
+        res["ok"] = true;
+        res["path"] = path;
+        sendJson(request, res);
+    }
 }
 
 void ApiServer::handlePanelUpdateChunk(AsyncWebServerRequest* request, uint8_t* data,
@@ -2676,6 +2823,59 @@ void ApiServer::handleDisplaysUpdate(AsyncWebServerRequest* request, const Strin
     response["ok"] = true;
     response["restartRequired"] = false;
     response["message"] = "Displays/pages saved and applied.";
+    sendJson(request, response);
+}
+
+// Delete one page file and drop it from every display's page_order (and as a
+// display's start page, which falls back to the first page left in its order).
+void ApiServer::handleDisplayPageDelete(AsyncWebServerRequest* request, const String& pageId) {
+    bool valid = pageId.length() > 0 && pageId.length() <= 48;
+    for (size_t i = 0; valid && i < pageId.length(); ++i) {
+        const char c = pageId[i];
+        valid = isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
+    }
+    if (!valid) {
+        sendError(request, 400, "Invalid page id");
+        return;
+    }
+    const String path = String(OF_DISPLAY_PAGES_PATH) + "/" + pageId + ".json";
+    if (!StorageManager::instance().exists(path)) {
+        sendError(request, 404, "Page not found");
+        return;
+    }
+    if (!StorageManager::instance().remove(path)) {
+        sendError(request, 500, "Failed to delete page " + pageId);
+        return;
+    }
+
+    JsonDocument cfg;
+    bool displaysChanged = false;
+    if (StorageManager::instance().readJson(OF_DISPLAYS_PATH, cfg) && cfg["displays"].is<JsonArray>()) {
+        for (JsonObject d : cfg["displays"].as<JsonArray>()) {
+            if (d["page_order"].is<JsonArray>()) {
+                JsonArray order = d["page_order"].as<JsonArray>();
+                for (int i = static_cast<int>(order.size()) - 1; i >= 0; --i) {
+                    if ((order[i] | String("")) == pageId) { order.remove(i); displaysChanged = true; }
+                }
+            }
+            if ((d["page"] | String("")) == pageId) {
+                JsonArray order = d["page_order"].as<JsonArray>();
+                if (!order.isNull() && order.size() > 0) d["page"] = order[0].as<const char*>();
+                else d.remove("page");
+                displaysChanged = true;
+            }
+        }
+        if (displaysChanged && !StorageManager::instance().writeJson(OF_DISPLAYS_PATH, cfg)) {
+            sendError(request, 500, "Page deleted, but the display config could not be updated");
+            return;
+        }
+    }
+    if (displaysChanged) DisplayManager::instance().requestReload();
+    else                 DisplayManager::instance().requestPagesReload();
+
+    JsonDocument response;
+    response["ok"] = true;
+    response["message"] = "Page " + pageId + " deleted.";
     sendJson(request, response);
 }
 
@@ -3314,19 +3514,63 @@ void ApiServer::sendFsList(AsyncWebServerRequest* request) const {
         return;
     }
 
-    JsonDocument doc;
-    doc["path"] = path;
-    auto entries = doc["entries"].to<JsonArray>();
-    const String prefix = (path == "/") ? String("/") : (path + "/");
-    for (const auto& e : StorageManager::instance().listEntries(path)) {
-        auto obj = entries.add<JsonObject>();
-        obj["name"] = e.name;
-        obj["path"] = prefix + e.name;
-        obj["type"] = e.isDir ? "dir" : "file";
-        obj["size"] = e.size;
+    // Streamed entry by entry: a directory like /www/assets has 100+ entries,
+    // and one document + one String for all of them didn't fit the heap of a
+    // classic ESP32 without PSRAM.
+    struct State {
+        decltype(StorageManager::instance().listEntries(path)) entries;
+        String prefix, cur;
+        size_t idx = 0, off = 0;
+        uint8_t stage = 0;   // 0 header · 1 entries · 2 footer · 3 done
+    };
+    auto st = std::make_shared<State>();
+    st->entries = StorageManager::instance().listEntries(path);
+    st->prefix = (path == "/") ? String("/") : (path + "/");
+    {
+        JsonDocument head;
+        head["path"] = path;
+        serializeJson(head, st->cur);
+        st->cur.remove(st->cur.length() - 1);
+        st->cur += ",\"entries\":[";
     }
-    doc["count"] = entries.size();
-    sendJson(request, doc);
+    AsyncWebServerResponse* resp = request->beginChunkedResponse("application/json",
+        [st](uint8_t* buf, size_t maxLen, size_t) -> size_t {
+            size_t n = 0;
+            while (n < maxLen) {
+                if (st->off < st->cur.length()) {
+                    const size_t k = min(maxLen - n, st->cur.length() - st->off);
+                    memcpy(buf + n, st->cur.c_str() + st->off, k);
+                    n += k;
+                    st->off += k;
+                    continue;
+                }
+                st->cur = "";
+                st->off = 0;
+                if (st->stage == 0) {
+                    st->stage = 1;   // header was prepared up front
+                } else if (st->stage == 1) {
+                    if (st->idx >= st->entries.size()) { st->stage = 2; continue; }
+                    const auto& e = st->entries[st->idx];
+                    JsonDocument one;
+                    one["name"] = e.name;
+                    one["path"] = st->prefix + e.name;
+                    one["type"] = e.isDir ? "dir" : "file";
+                    one["size"] = e.size;
+                    String txt;
+                    serializeJson(one, txt);
+                    if (!txt.length()) return n ? n : RESPONSE_TRY_AGAIN;   // heap: retry
+                    st->cur = st->idx ? "," + txt : txt;
+                    st->idx++;
+                } else if (st->stage == 2) {
+                    st->cur = "],\"count\":" + String(st->entries.size()) + "}";
+                    st->stage = 3;
+                } else {
+                    break;
+                }
+            }
+            return n;
+        });
+    request->send(resp);
 }
 
 void ApiServer::sendFsDownload(AsyncWebServerRequest* request) const {

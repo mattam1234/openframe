@@ -824,7 +824,7 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import api from '../api/client'
+import api, { pagesFromReply } from '../api/client'
 import { secondsToHhmm, hhmmToSeconds } from '../lib/timeFormat'
 import { useWebSocketStore } from '../stores/websocket'
 
@@ -1009,7 +1009,7 @@ async function refresh() {
     variablesList.value = Object.keys(vars.variables || {})
     inputsList.value = (ins.digital || []).map(i => i.id).filter(Boolean)
     displaysList.value = (disp.displays || []).map(d => d.id).filter(Boolean)
-    pagesList.value = pages.pages || []
+    pagesList.value = pagesFromReply(pages)
   } catch (err) {
     statusMessage.value = { type: 'error', text: err.message || 'Failed to load data' }
   } finally {

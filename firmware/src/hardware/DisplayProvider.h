@@ -200,6 +200,9 @@ public:
                                  int16_t w, int16_t h) {
         (void)x;(void)y;(void)px;(void)w;(void)h;
     }
+    // The manager is about to free its decoded images: drop any reference to pixel
+    // data passed to drawImage*() that is kept beyond present().
+    virtual void releaseImages() {}
     // Blit a 1-bit image (MSB-first, rows byte-padded) in `color` (mono: on/off).
     virtual void drawImage1bit(int16_t x, int16_t y, const uint8_t* bits,
                                int16_t w, int16_t h, uint16_t color) {

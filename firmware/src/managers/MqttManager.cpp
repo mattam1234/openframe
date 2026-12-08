@@ -167,7 +167,11 @@ bool MqttManager::publish(const String& subtopic, const String& payload, bool re
 
 bool MqttManager::publishRaw(const String& topic, const String& payload, bool retained) {
     if (!_client.connected()) return false;
-    return _client.publish(topic.c_str(), payload.c_str(), retained);
+    // A String whose allocation failed (low heap) has no buffer: c_str() is null.
+    const char* t = topic.c_str();
+    const char* p = payload.c_str();
+    if (!t || !p || !*t) return false;
+    return _client.publish(t, p, retained);
 }
 
 void MqttManager::subscribe(const String& subtopic, MessageCallback cb) {

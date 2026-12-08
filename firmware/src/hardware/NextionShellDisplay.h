@@ -29,6 +29,7 @@
 #include "DisplayProvider.h"
 #include <FS.h>
 #include <deque>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,7 @@ public:
     void   drawLineShape(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t color) override;
     void   drawRectShape(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color, bool filled) override;
     void   drawCircleShape(int16_t x, int16_t y, int16_t r, uint16_t color, bool filled) override;
+    void   releaseImages() override;
     void   drawImageRGB565(int16_t x, int16_t y, const uint16_t* px, int16_t w, int16_t h) override;
     void   drawImage1bit(int16_t x, int16_t y, const uint8_t* bits, int16_t w, int16_t h,
                          uint16_t color) override;
@@ -109,6 +111,29 @@ private:
     bool   opaque(const Prim& p) const;
     void   emitImage(const Prim& p);
 
+    // Images are converted to fill commands lazily, a row at a time, while the link
+    // drains (a page of logos would otherwise need >100 KB of queued commands). The
+    // queue holds a marker (length 0) where the image's commands belong, so z-order
+    // is kept. The job reads the manager's cached pixels; releaseImages() drops all
+    // jobs (and schedules a full redraw) before that cache is freed.
+    struct Run { int16_t x, len, y0, h; uint16_t c; };
+    struct ImageJob {
+        int16_t x = 0, y = 0, w = 0, h = 0;
+        uint16_t color = 0;
+        bool     mono = false;
+        uint8_t  tol = 0;
+        int16_t  row = 0;                  // next source row to convert
+        const uint8_t* data = nullptr;
+        std::vector<Run> open;             // runs still growing downwards
+        std::string out;                   // converted commands not yet sent
+        size_t   outHead = 0;
+        std::deque<uint16_t> outLens;
+    };
+    std::deque<ImageJob> _imgJobs;
+    bool   advanceImageJob(ImageJob& j);                // convert one row; false when done
+    bool   sendQueued(const char* data, uint16_t len);  // flow-controlled write
+    void   clearQueue();
+
     // ── Link ─────────────────────────────────────────────────────────────────
     enum Link : uint8_t { L_PROBE, L_READY, L_UPDATE };
     DisplayConfig   _cfg;
@@ -131,7 +156,7 @@ private:
     // Outgoing queue + bkcmd=3 flow control.
     // Bytes in flight. The panel buffer is 1024 bytes, but it also holds commands
     // still executing (a large xstr/fill takes a while) — keep well clear of it.
-    static constexpr uint16_t kWindow     = 480;
+    static constexpr uint16_t kWindow     = 320;
     static constexpr uint8_t  kAckRing    = 96;
     static constexpr uint32_t kAckTimeout = 300;   // ms; lost ack → release the window
     // Backlog above which present() defers recording a new frame (the manager re-renders

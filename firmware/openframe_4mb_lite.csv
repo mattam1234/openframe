@@ -1,0 +1,15 @@
+# OpenFrame 4 MB flash layout for the classic-ESP32 lite build (esp32lite).
+#
+# Same as openframe_4mb.csv (one app slot, large LittleFS), but with a 64 KB NVS
+# instead of 20 KB. The 20 KB one fills up with the NVS backups of config/pages,
+# after which those backups are skipped. NVS moves to the end of flash (taking half
+# of the coredump area) so the app and LittleFS keep their offsets: switching
+# layouts keeps the filesystem; only the old NVS contents are left behind.
+# 0x9000–0xE000 (the old NVS) is unused.
+#
+# Name,     Type, SubType,  Offset,    Size,      Flags
+otadata,    data, ota,      0xe000,    0x2000,
+factory,    app,  factory,  0x10000,   0x1F0000,
+spiffs,     data, spiffs,   0x200000,  0x1E0000,
+nvs,        data, nvs,      0x3E0000,  0x10000,
+coredump,   data, coredump, 0x3F0000,  0x10000,
