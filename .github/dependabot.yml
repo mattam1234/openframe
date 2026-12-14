@@ -30,6 +30,12 @@ updates:
     groups:
       cms-minor-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      # Typings must match the oldest Node the CMS runs on (node:22-alpine in
+      # cms/Dockerfile). A newer major would type-check Node APIs the container
+      # lacks, so bump this by hand together with the runtime.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
