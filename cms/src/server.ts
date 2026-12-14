@@ -107,7 +107,7 @@ export function createServer(
     // forever; index.html (below) keeps the default revalidate-every-load.
     app.use('/app/assets', express.static(path.join(webDist, 'assets'), { immutable: true, maxAge: '1y' }));
     app.use('/app', express.static(webDist));
-    app.get('/app/*', (_req, res) => res.sendFile(path.join(webDist, 'index.html')));
+    app.get('/app/{*splat}', (_req, res) => res.sendFile(path.join(webDist, 'index.html')));
   }
 
   // ── Auth (public endpoints) ──────────────────────────────────────────────────
