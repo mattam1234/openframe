@@ -129,10 +129,27 @@ jobs:
           path: frontend/playwright-report
           retention-days: 7
 
-      # CMS Vue UI E2E — reuses the Chromium installed above.
+      # CMS Vue UI E2E — pins its own @playwright/test version independently
+      # of frontend's, so it needs its own browser install rather than
+      # assuming the Chromium revision installed above still matches.
       - name: Install CMS web UI
         working-directory: cms/web
         run: npm ci
+
+      - name: Resolve CMS web Playwright version
+        id: pw-cms-web
+        working-directory: cms/web
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache CMS web Playwright browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw-cms-web.outputs.version }}
+
+      - name: Install CMS web Playwright Chromium
+        working-directory: cms/web
+        run: npx playwright install --with-deps chromium
 
       - name: CMS web E2E tests
         working-directory: cms/web
