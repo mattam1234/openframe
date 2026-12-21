@@ -2,8 +2,10 @@
 #include "../OpenFrameConfig.h"
 #include "../core/PlatformCompat.h"  // of_i2c_begin — owns the shared I²C bus pins
 #include "../managers/TimeManager.h"  // DateTime widget formatting
+#include "../managers/WiFiManager.h"  // {ip} / {ssid} placeholders in text widgets
 #include "TouchManager.h"             // button widgets publish their touch zones here
 #include "OutputManager.h"            // buzzer "tick" feedback on interactive taps
+#include "NextionShellDisplay.h"      // ESP-drawn Nextion ("nextion_shell")
 #include <time.h>
 #include <math.h>
 
@@ -1699,6 +1701,7 @@ void DisplayManager::loop() {
         reloadPages();
     }
     const uint32_t nowMs = millis();
+    pollDisplays();                    // input + link upkeep, every pass (not tied to renders)
     updateNightAndBrightness(nowMs);   // no-op between the ~10 s checks
     advanceRotations(nowMs);
     renderDisplays(nowMs);
@@ -1718,6 +1721,13 @@ bool DisplayManager::setActivePage(const String& displayId, const String& pageId
     const auto* page = findPageForDisplay(display.config, pageId);
     if (!page) return false;
 
+    if (display.currentPageId != page->id) {
+    #if defined(OF_PLATFORM_ESP32)
+        // Without PSRAM the decoded images of the page being left would otherwise
+        // stay in the heap for good; they're cheap to re-read when it comes back.
+        if (!psramFound()) clearImageCache();
+    #endif
+    }
     display.currentPageId = page->id;
     display.dirty = true;
     // Explicit navigation defers the next auto-rotation by a full interval, so
@@ -1849,6 +1859,14 @@ void DisplayManager::registerBuiltInDisplays() {
             return std::unique_ptr<DisplayProvider>(new NextionDisplayProvider());
         });
     }
+    // Nextion running the OpenFrame shell .tft: the ESP draws every widget and reads
+    // raw touch (see NextionShellDisplay.h). The component-based "nextion" stays for
+    // panels with their own HMI-editor GUI.
+    if (!_registry.count("nextion_shell")) {
+        registerDisplay("nextion_shell", []() {
+            return std::unique_ptr<DisplayProvider>(new NextionShellDisplayProvider());
+        });
+    }
 }
 
 bool DisplayManager::loadConfig() {
@@ -1943,6 +1961,12 @@ bool DisplayManager::loadConfig() {
         cfg.txPin             = static_cast<int8_t>(readInt16(item["tx_pin"], -1));
         cfg.baudRate          = item["baud_rate"] | static_cast<uint32_t>(9600);
         cfg.uartNum           = readUint8(item["uart_num"], 2);
+        cfg.fastBaud          = item["fast_baud"] | static_cast<uint32_t>(921600);
+        cfg.fontHeights.clear();
+        for (JsonVariantConst h : item["font_heights"].as<JsonArrayConst>()) {
+            const int v = h.as<int>();
+            if (v > 0 && v < 256) cfg.fontHeights.push_back(static_cast<uint8_t>(v));
+        }
 
         cfg.id = ensureUniqueId(cfg.id, cfg.type);
 
@@ -1974,7 +1998,13 @@ bool DisplayManager::loadPages() {
         return candidate;
     };
 
-    for (const auto& entry : StorageManager::instance().listDir(OF_DISPLAY_PAGES_PATH)) {
+    // Sized up front and moved, not copied: on boards without PSRAM, growing these
+    // vectors by doubling (and deep-copying every page's strings) briefly needed
+    // twice the pages' memory and could abort the reload.
+    const auto pageFiles = StorageManager::instance().listDir(OF_DISPLAY_PAGES_PATH);
+    _pages.reserve(_pages.size() + pageFiles.size());
+    for (const auto& entry : pageFiles) {
+        if (!entry.endsWith(".json")) continue;   // e.g. a write's temp file
         String path = entry;
         if (!path.startsWith("/")) {
             path = String(OF_DISPLAY_PAGES_PATH) + "/" + path;
@@ -1994,6 +2024,7 @@ bool DisplayManager::loadPages() {
         if (!doc["bg"].isNull()) { page.bgColor = readColor(doc["bg"], 0x0000); page.hasBg = true; }
 
         if (doc["widgets"].is<JsonArray>()) {
+            page.widgets.reserve(doc["widgets"].as<JsonArrayConst>().size());
             for (JsonObjectConst item : doc["widgets"].as<JsonArrayConst>()) {
                 DisplayWidget widget;
                 widget.type       = widgetTypeFromString(item["type"] | String("text"));
@@ -2018,11 +2049,11 @@ bool DisplayManager::loadPages() {
                 widget.filled     = item["filled"] | false;
                 widget.minVal     = item["min"] | 0.0f;
                 widget.maxVal     = item["max"] | 100.0f;
-                page.widgets.push_back(widget);
+                page.widgets.push_back(std::move(widget));
             }
         }
 
-        _pages.push_back(page);
+        _pages.push_back(std::move(page));
     }
 
     return true;
@@ -2181,6 +2212,33 @@ void DisplayManager::applyBrightness(DisplayInstance& display) {
     }
 }
 
+void DisplayManager::pollDisplays() {
+    of_lock_guard<of_recursive_mutex> lk(_mtx);
+    for (auto& display : _displays) {
+        if (display.provider) display.provider->poll();
+    }
+}
+
+bool DisplayManager::startPanelUpdate(const String& displayId, const String& path, String& error) {
+    of_lock_guard<of_recursive_mutex> lk(_mtx);
+    for (auto& display : _displays) {
+        if (display.config.id != displayId || !display.provider) continue;
+        return display.provider->startPanelUpdate(path, error);
+    }
+    error = "unknown or inactive display: " + displayId;
+    return false;
+}
+
+bool DisplayManager::panelUpdateStatus(const String& displayId, JsonObject out) const {
+    of_lock_guard<of_recursive_mutex> lk(_mtx);
+    for (const auto& display : _displays) {
+        if (display.config.id != displayId || !display.provider) continue;
+        display.provider->panelUpdateStatus(out);
+        return true;
+    }
+    return false;
+}
+
 void DisplayManager::renderDisplays(uint32_t nowMs) {
     // Hold the lock for the whole pass: renderDisplay touches _displays, _pages, the
     // image cache and the sparkline history, all of which a web-task reload/evict can
@@ -2208,9 +2266,13 @@ void DisplayManager::renderDisplay(DisplayInstance& display, uint32_t nowMs) {
     }
 
     display.provider->clear();
+    // Retained surfaces (no framebuffer) get the background as state and each widget
+    // bracketed, so they can redraw only what changed (see DisplayProvider::retained).
+    const bool retained = display.provider->retained();
+    if (retained) display.provider->setBackground(page && page->hasBg ? page->bgColor : 0x0000);
     if (page) {
         // Page background (colour panels; mono fills a box, usually left off).
-        if (page->hasBg) {
+        if (page->hasBg && !retained) {
             display.provider->drawRectShape(0, 0, display.config.width, display.config.height,
                                             page->bgColor, /*filled=*/true);
         }
@@ -2232,7 +2294,9 @@ void DisplayManager::renderDisplay(DisplayInstance& display, uint32_t nowMs) {
             const bool pressed = isInteractiveType(widget.type)
                               && widget.id == _pressedWidgetId
                               && display.config.id == _pressedDisplayId;
+            if (retained) display.provider->beginItem();
             renderWidget(*display.provider, widget, display.config.width, display.config.height, pressed);
+            if (retained) display.provider->endItem();
         }
     }
     // Notification overlay: drawn on top of the page content, then the finished
@@ -2244,7 +2308,9 @@ void DisplayManager::renderDisplay(DisplayInstance& display, uint32_t nowMs) {
         const int16_t overlayY = static_cast<int16_t>(display.config.height > 8
                                     ? static_cast<int16_t>(display.config.height) - 8
                                     : 0);
+        if (retained) display.provider->beginItem();
         display.provider->drawWidget("_notif", 0, overlayY, _notifMessage, 1);
+        if (retained) display.provider->endItem();
     } else if (_notifMessage.length() && nowMs >= _notifExpireMs) {
         // Overlay expired — this frame is already drawn without it.
         _notifMessage  = "";
@@ -2304,7 +2370,14 @@ const DisplayPage* DisplayManager::firstPageForDisplay(const DisplayConfig& conf
 
 String DisplayManager::resolveWidgetText(const DisplayWidget& widget) const {
     if (widget.type == DisplayWidgetType::Text) {
-        return widget.text;
+        // Network placeholders, e.g. "http://{ip}" — so a page can show where to reach
+        // the web UI. {ssid} is the joined network, or the device's own AP name.
+        if (widget.text.indexOf('{') < 0) return widget.text;
+        String t = widget.text;
+        if (t.indexOf("{ip}") >= 0)   t.replace("{ip}", WiFiManager::instance().localIP());
+        if (t.indexOf("{ssid}") >= 0) t.replace("{ssid}", WiFiManager::instance().isApMode()
+                                                              ? WiFi.softAPSSID() : WiFi.SSID());
+        return t;
     }
 
     if (widget.type == DisplayWidgetType::DateTime) {
@@ -2374,6 +2447,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
             DisplayStyle s;
             s.color = w.color; s.bgColor = w.bgColor; s.hasBg = w.hasBg;
             s.size  = w.textSize ? w.textSize : 1;
+            s.align = w.align;
             p.drawTextStyled(x, w.y, text, s);
             break;
         }
@@ -2440,6 +2514,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
             const int16_t textH = static_cast<int16_t>(8 * size);
             DisplayStyle s;
             s.color = w.color; s.bgColor = w.bgColor; s.hasBg = false; s.size = size;
+            s.align = TextAlign::Center;
             p.drawTextStyled(static_cast<int16_t>(w.x + (bw - textW) / 2),
                              static_cast<int16_t>(w.y + (bh - textH) / 2), w.text, s);
             break;
@@ -2465,6 +2540,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
             const int16_t tw = static_cast<int16_t>(label.length()) * 6 * size;
             const int16_t th = static_cast<int16_t>(8 * size);
             DisplayStyle s; s.color = pressed ? w.bgColor : w.color; s.size = size;
+            s.align = TextAlign::Center;
             p.drawTextStyled(static_cast<int16_t>(bx + (bw - tw) / 2),
                              static_cast<int16_t>(by + (bh - th) / 2), label, s);
             break;
@@ -2504,6 +2580,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
                 int16_t tx = static_cast<int16_t>(kx - tw / 2);
                 if (tx < 0) tx = 0;
                 DisplayStyle s; s.color = w.color; s.size = size;
+                s.align = TextAlign::Center;
                 p.drawTextStyled(tx, static_cast<int16_t>(by - 8 * size - 1), val, s);
             }
             break;
@@ -2527,6 +2604,7 @@ void DisplayManager::renderWidget(DisplayProvider& p, const DisplayWidget& w,
             String val = resolveWidgetText(w);
             const int16_t tw = static_cast<int16_t>(val.length()) * 6 * size;
             DisplayStyle s; s.color = w.color; s.size = size;
+            s.align = TextAlign::Center;
             p.drawTextStyled(static_cast<int16_t>(bx + (bw - tw) / 2),
                              static_cast<int16_t>(midY - 4 * size), val, s);
             break;
@@ -2648,6 +2726,7 @@ const DisplayManager::CachedImage* DisplayManager::loadImage(const String& name)
 }
 
 void DisplayManager::clearImageCache() {
+    for (auto& d : _displays) if (d.provider) d.provider->releaseImages();
     for (auto& kv : _imageCache) {
         if (kv.second.data) free(kv.second.data);
     }
@@ -2658,6 +2737,7 @@ void DisplayManager::evictImage(const String& name) {
     of_lock_guard<of_recursive_mutex> lk(_mtx);
     auto it = _imageCache.find(name);
     if (it == _imageCache.end()) return;
+    for (auto& d : _displays) if (d.provider) d.provider->releaseImages();
     if (it->second.data) free(it->second.data);
     _imageCache.erase(it);
     for (auto& d : _displays) d.dirty = true;  // force a redraw with the new file

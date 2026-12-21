@@ -32,6 +32,7 @@
 #include "managers/PushNotifier.h"       // self-gated on OF_ENABLE_PUSH
 #include "managers/WeatherManager.h"     // self-gated on OF_ENABLE_WEATHER
 #include "managers/PowerManager.h"
+#include "managers/SerialConsole.h"     // gated on OF_ENABLE_SERIAL_CONSOLE
 #include "api/ApiServer.h"
 
 static constexpr const char* TAG = "Main";
@@ -181,6 +182,9 @@ void loop() {
         SensorManager::instance().loop();
         DisplayManager::instance().loop();
         TouchManager::instance().loop();
+#if OF_ENABLE_SERIAL_CONSOLE
+        SerialConsole::instance().loop();   // USB panel (.tft) update for first setup
+#endif
         ModuleManager::instance().loop();
         ActionEngine::instance().loop();
         MacroManager::instance().loop();

@@ -94,6 +94,7 @@ Encoders and keypads are configured in `inputs.json` (Filesystem browser) — se
 | `st7789` | SPI | colour TFT incl. the 1.14" 240×135 IPS panel |
 | `ili9341` | SPI | 320×240 colour TFT (ILI9342-compatible) |
 | `nextion` | UART | smart display (own GUI) |
+| `nextion_shell` | UART | Nextion drawn by OpenFrame (Screen Designer pages, touch, images) — see [nextion-shell.md](nextion-shell.md) |
 
 **SPI TFT wiring**: set `cs_pin` + `dc_pin`, an optional `reset_pin`, and the
 **`bl_pin`** (backlight) — without the backlight pin driven the panel inits but

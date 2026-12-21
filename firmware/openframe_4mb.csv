@@ -1,4 +1,4 @@
-# OpenFrame 4 MB flash layout (ESP32-C3) — single app slot, large LittleFS.
+# OpenFrame 4 MB flash layout (ESP32-C3, classic-ESP32 lite) — single app slot, large LittleFS.
 #
 # A 4 MB part can't fit twin OTA app slots (~1.8 MB each) alongside the ~1.1 MB
 # web UI, so this scheme keeps ONE app slot and gives the rest to the
