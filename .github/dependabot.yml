@@ -4,6 +4,7 @@ version: 2
 updates:
   - package-ecosystem: npm
     directory: /frontend
+    target-branch: develop
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -15,6 +16,7 @@ updates:
 
   - package-ecosystem: npm
     directory: /cms/web
+    target-branch: develop
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -24,6 +26,7 @@ updates:
 
   - package-ecosystem: npm
     directory: /cms
+    target-branch: develop
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -36,8 +39,13 @@ updates:
       # lacks, so bump this by hand together with the runtime.
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # TS majors can add breaking type-checker rules across the codebase;
+      # bump this by hand after reviewing the migration guide.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
+    target-branch: develop
     schedule:
       interval: weekly
