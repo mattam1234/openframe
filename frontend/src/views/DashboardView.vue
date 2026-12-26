@@ -363,6 +363,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useWebSocketStore } from '../stores/websocket'
 import { useDeviceStore } from '../stores/device'
 import api from '../api/client'
+import { startVisiblePoll } from '../lib/visiblePoll'
 import OutputControlCard from '../components/OutputControlCard.vue'
 import ScreenPreview from '../components/ScreenPreview.vue'
 
@@ -379,7 +380,7 @@ const selfTest = ref({ busy: false, result: null, error: '' })
 // displays configured" from "haven't fetched yet".
 const screens = ref([])
 const screensLoaded = ref(false)
-let screensTimer = null
+let stopScreensPoll = null
 
 async function refreshScreens() {
   try {
@@ -491,11 +492,11 @@ onMounted(() => {
   api.get('/api/outputs/state').then((d) => { outputs.value = d.outputs || [] }).catch(() => {})
   api.get('/api/crashlog').then((d) => { crashlog.value = d.resets || [] }).catch(() => {})
   refreshScreens()
-  screensTimer = setInterval(refreshScreens, 2000)
+  stopScreensPoll = startVisiblePoll(refreshScreens, 2000)
 })
 
 onUnmounted(() => {
-  if (screensTimer) { clearInterval(screensTimer); screensTimer = null }
+  if (stopScreensPoll) { stopScreensPoll(); stopScreensPoll = null }
 })
 
 const storagePercent = computed(() =>
