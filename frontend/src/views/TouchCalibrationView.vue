@@ -236,6 +236,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import api from '../api/client'
+import { startVisiblePoll } from '../lib/visiblePoll'
 
 const loading = ref(false)
 const saving = ref(false)
@@ -377,13 +378,13 @@ async function save() {
   }
 }
 
-let timer = null
+let stopPoll = null
 onMounted(async () => {
   await refresh()
-  timer = setInterval(poll, 300)
+  stopPoll = startVisiblePoll(poll, 300)
 })
 onUnmounted(() => {
-  if (timer) clearInterval(timer)
+  if (stopPoll) stopPoll()
 })
 </script>
 
